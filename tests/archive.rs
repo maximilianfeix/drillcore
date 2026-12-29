@@ -120,9 +120,32 @@ fn small_archives_cannot_cause_endless_work() {
     files.push(("blobs/sha256/3".into(), br#"{"manifests":[]}"#.to_vec()));
     let bomb = tar(&files.iter().map(|(n, d)| File(n, d)).collect::<Vec<_>>());
     assert!(format!("{:#}", read(&bomb).unwrap_err()).contains("more than 1000"));
+}
 
-    let bomb = zstd(&tar(&[File("zeros", &vec![0; 50 << 20])]));
-    assert!(format!("{:#}", read(&bomb).unwrap_err()).contains("200 times"));
+#[test]
+fn small_archives_cannot_fill_the_memory() {
+    let error = |files: &[(&str, String)]| {
+        let items: Vec<_> = files.iter().map(|(name, data)| File(name, data.as_bytes())).collect();
+        format!("{:#}", read(&tar(&items)).unwrap_err())
+    };
+    let index = |digest: &str, name: &str, count: usize| {
+        let key = "org.opencontainers.image.ref.name";
+        let entry = format!(r#"{{"digest":"sha256:{digest}","annotations":{{"{key}":"{name}"}}}}"#);
+        format!(r#"{{"manifests":[{}]}}"#, vec![entry; count].join(","))
+    };
+    let manifest = r#"{"config":{"digest":"sha256:c"},"layers":[]}"#;
+    // One manifest that is listed again and again.
+    let files = [
+        ("index.json", index("1", "a", 100)),
+        ("blobs/sha256/1", index("2", "a", 1000)),
+        ("blobs/sha256/2", manifest.into()),
+        ("blobs/sha256/c", "{}".into()),
+    ];
+    assert!(error(&files).contains("more than 10000"));
+    let files = [("index.json", index("2", &"a".repeat(5000), 1)), ("blobs/sha256/2", manifest.into())];
+    assert!(error(&files).contains("name is too long"));
+    let padded = format!("{manifest}{}", " ".repeat(17 << 20));
+    assert!(error(&[("index.json", index("2", "a", 1)), ("blobs/sha256/2", padded)]).contains("too large"));
 }
 
 #[cfg(unix)]
