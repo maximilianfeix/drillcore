@@ -1,12 +1,13 @@
 //! One tree for all layers. Every path keeps each version that a layer shipped and what hid it.
 //!
-//! Rules, following the OCI image spec:
+//! Rules, from the OCI image spec and, where it is silent, from what containerd does with overlayfs:
 //! - `.wh.NAME` deletes `NAME` and everything below it, but only what lower layers added.
 //! - `.wh..wh..opq` deletes everything in its directory that lower layers added.
 //! - An entry replaces an earlier entry with the same path. A directory keeps its content when
 //!   another directory replaces it.
-//! - A directory without an own entry exists as long as something in it does. It replaces a file
-//!   or link of the same name, which is what overlay file systems do.
+//! - An entry or whiteout in a directory makes that a directory, even if lower layers have a file or
+//!   link there. A directory that no layer lists has no version of its own.
+//! - Paths that lead through a symbolic link of the same layer end up where the link points.
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,12 +15,19 @@ use crate::archive::{Entry, Kind};
 
 pub const ROOT: usize = 0;
 /// Real archives link to the first copy. The limit keeps a hostile chain of links from taking forever.
+/// The content behind a longer chain counts as unknown.
 const MAX_LINKS: usize = 40;
+/// Path components that are looked up behind symbolic links, for all layers together.
+const MAX_LINK_STEPS: usize = 50_000_000;
 
 pub struct Model<'a> {
     layers: Vec<&'a [Entry]>,
     /// Parents come before their children. The first node is the root directory.
     pub nodes: Vec<Node<'a>>,
+    /// The targets of all hard links, by layer and entry
+    targets: HashMap<(usize, usize), usize>,
+    /// Size of files that claim to be the root directory. Engines ignore them.
+    nameless: u64,
 }
 
 #[derive(Default)]
@@ -65,41 +73,55 @@ pub enum Change {
 }
 
 enum Whiteout<'a> {
-    /// The path of the deleted file
-    Name(String),
-    /// The directory
-    Opaque(&'a str),
+    Name(&'a str),
+    Opaque,
     /// Bookkeeping of the aufs driver, such as `.wh..wh.plnk`
     Internal,
 }
 
+/// Finds the nodes for the paths of one layer.
+struct Paths<'a> {
+    ids: HashMap<(usize, &'a str), usize>,
+    /// Nodes that the current layer made something else than a directory: the index of the entry, and
+    /// the target if it is a symbolic link.
+    own: HashMap<usize, (usize, Option<&'a str>)>,
+    link_steps: usize,
+}
+
 impl<'a> Model<'a> {
     pub fn new(layers: impl IntoIterator<Item = &'a [Entry]>) -> Self {
-        let mut model = Self { layers: layers.into_iter().collect(), nodes: vec![Node::default()] };
-        let mut ids = HashMap::from([("", ROOT)]);
+        let layers: Vec<_> = layers.into_iter().collect();
+        let mut model = Self { layers, nodes: vec![Node::default()], targets: HashMap::new(), nameless: 0 };
+        let mut paths = Paths { ids: HashMap::new(), own: HashMap::new(), link_steps: 0 };
         for layer in 0..model.layers.len() {
             let entries = model.layers[layer];
+            paths.own.clear();
+            // Whiteouts never affect their own layer, wherever they are in the archive. So they are
+            // applied first, and the entries follow.
             let mut puts = Vec::with_capacity(entries.len());
-            // Whiteouts never affect their own layer, wherever they are in the archive.
             for (index, entry) in entries.iter().enumerate() {
-                match whiteout(&entry.path) {
-                    None => puts.push(index),
-                    Some(Whiteout::Name(path)) => {
-                        if let Some(&node) = ids.get(&*path) {
-                            model.hide(node, layer, Why::Deleted);
-                            model.hide_below(node, layer, Why::Deleted);
-                        }
+                if let Some(whiteout) = whiteout(&entry.path) {
+                    model.white_out(whiteout, layer, index, &mut paths);
+                } else if entry.path.is_empty() && entry.kind != Kind::Dir {
+                    model.nameless = model.nameless.saturating_add(entry.size);
+                } else {
+                    let node = model.node(&entry.path, &mut paths);
+                    let mut link = entry.link.as_deref().filter(|_| entry.kind == Kind::Symlink);
+                    if let (Kind::Hardlink, Some(target)) = (entry.kind, &entry.link) {
+                        let target = model.node(target, &mut paths);
+                        model.targets.insert((layer, index), target);
+                        // A second name of a symbolic link is one too.
+                        link = paths.own.get(&target).and_then(|own| own.1);
                     }
-                    Some(Whiteout::Opaque(dir)) => {
-                        if let Some(&node) = ids.get(dir) {
-                            model.hide_below(node, layer, Why::Deleted);
-                        }
+                    if entry.kind != Kind::Dir {
+                        paths.own.insert(node, (index, link));
+                    } else if let Some(own) = paths.own.get_mut(&node) {
+                        own.1 = None;
                     }
-                    Some(Whiteout::Internal) => {}
+                    puts.push((node, index));
                 }
             }
-            for index in puts {
-                let node = model.node(&entries[index].path, &mut ids);
+            for (node, index) in puts {
                 model.put(node, layer, index);
             }
         }
@@ -111,26 +133,99 @@ impl<'a> Model<'a> {
         model
     }
 
-    /// Finds or creates the node for `path`.
-    fn node(&mut self, path: &'a str, ids: &mut HashMap<&'a str, usize>) -> usize {
-        let mut missing = Vec::new();
-        let mut known = path;
-        let mut parent = loop {
-            if let Some(&id) = ids.get(known) {
-                break id;
-            }
-            missing.push(known);
-            known = parent_path(known);
-        };
-        for path in missing.into_iter().rev() {
-            let id = self.nodes.len();
-            let name = path.rsplit('/').next().unwrap_or(path);
-            self.nodes.push(Node { name, parent, ..Node::default() });
-            self.nodes[parent].children.push(id);
-            ids.insert(path, id);
-            parent = id;
+    /// Applies a whiteout to what lower layers added.
+    fn white_out(&mut self, whiteout: Whiteout<'a>, layer: usize, index: usize, paths: &mut Paths<'a>) {
+        let entry = &self.layers[layer][index];
+        if entry.size > 0 {
+            // Nothing should be in here. If there is, it ships and no container shows it.
+            let node = self.node(&entry.path, paths);
+            let hidden = Some(Hidden { layer, why: Why::Deleted });
+            self.nodes[node].versions.push(Version { layer, entry: index, hidden });
         }
-        parent
+        if matches!(whiteout, Whiteout::Internal) {
+            return;
+        }
+        let (dir, found) = self.walk(parent_path(&entry.path), paths, false);
+        let mut above = dir;
+        while above != ROOT {
+            self.make_dir(above, layer);
+            above = self.nodes[above].parent;
+        }
+        match whiteout {
+            Whiteout::Opaque if found => self.hide_below(dir, layer, Why::Deleted),
+            Whiteout::Name(name) if found => {
+                if let Some(&node) = paths.ids.get(&(dir, name)) {
+                    self.hide(node, layer, Why::Deleted);
+                    self.hide_below(node, layer, Why::Deleted);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Finds or creates the node for `path`.
+    fn node(&mut self, path: &'a str, paths: &mut Paths<'a>) -> usize {
+        self.walk(path, paths, true).0
+    }
+
+    /// Follows `path` through the links of the current layer. With `create`, the path is that of an
+    /// entry: a link at its end is not followed and missing nodes are added. Without, it is a directory.
+    /// Returns the last node that exists and whether that is the end of the path.
+    fn walk(&mut self, path: &'a str, paths: &mut Paths<'a>, create: bool) -> (usize, bool) {
+        let mut pending: Vec<&str> = path.rsplit('/').collect();
+        let mut at = ROOT;
+        // For each directory on the way, the last entry that replaced it or a directory above it.
+        // Links from before that are gone.
+        let mut replaced = vec![0];
+        let mut links = 0;
+        while let Some(name) = pending.pop() {
+            if links > 0 {
+                paths.link_steps += 1;
+            }
+            match name {
+                "" | "." => continue,
+                ".." => {
+                    at = self.nodes[at].parent;
+                    if replaced.len() > 1 {
+                        replaced.pop();
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let child = match paths.ids.get(&(at, name)) {
+                Some(&child) => child,
+                None if !create => return (at, false),
+                None => {
+                    let child = self.nodes.len();
+                    self.nodes.push(Node { name, parent: at, ..Node::default() });
+                    self.nodes[at].children.push(child);
+                    paths.ids.insert((at, name), child);
+                    child
+                }
+            };
+            let since = replaced[replaced.len() - 1];
+            let own = paths.own.get_mut(&child).filter(|own| own.0 >= since);
+            let index = own.as_ref().map_or(since, |own| own.0);
+            if let Some((_, link)) = own.filter(|_| !create || !pending.is_empty())
+                && let Some(target) = *link
+            {
+                if links < MAX_LINKS && paths.link_steps < MAX_LINK_STEPS {
+                    links += 1;
+                    if target.starts_with('/') {
+                        at = ROOT;
+                        replaced = vec![0];
+                    }
+                    pending.extend(target.rsplit('/'));
+                    continue;
+                }
+                // Links in a circle. The entry makes this a directory.
+                *link = None;
+            }
+            replaced.push(index);
+            at = child;
+        }
+        (at, true)
     }
 
     fn put(&mut self, node: usize, layer: usize, entry: usize) {
@@ -142,12 +237,16 @@ impl<'a> Model<'a> {
         let mut child = node;
         while child != ROOT && !std::mem::replace(&mut self.nodes[child].listed, true) {
             let parent = self.nodes[child].parent;
-            let is_dir = |v: &Version| self.layers[v.layer][v.entry].kind == Kind::Dir;
-            if !self.nodes[parent].versions.last().is_none_or(is_dir) {
-                self.hide(parent, layer, Why::Replaced);
-            }
+            self.make_dir(parent, layer);
             self.nodes[parent].live.push(child);
             child = parent;
+        }
+    }
+
+    /// Hides a file or link because something is in a directory of that name.
+    fn make_dir(&mut self, node: usize, layer: usize) {
+        if self.nodes[node].versions.last().is_some_and(|v| self.entry(v).kind != Kind::Dir) {
+            self.hide(node, layer, Why::Replaced);
         }
     }
 
@@ -222,7 +321,7 @@ impl<'a> Model<'a> {
         self.layers.iter().flat_map(|l| l.iter()).fold(0, |sum, e| sum.saturating_add(e.size))
     }
 
-    /// The buried files whose content is not visible through a hard link either.
+    /// The buried files and links, without hard links and files whose content is still visible.
     pub fn wasted(&self) -> Vec<(usize, &Version)> {
         let linked: HashSet<_> = self
             .nodes
@@ -231,11 +330,11 @@ impl<'a> Model<'a> {
             .filter(|v| v.hidden.is_none())
             .filter_map(|v| self.content(v))
             .collect();
-        self.buried().filter(|(_, v)| !linked.contains(&(v.layer, v.entry))).collect()
+        self.buried().filter(|(_, v)| self.content(v).is_none_or(|c| !linked.contains(&c))).collect()
     }
 
     pub fn wasted_bytes(&self) -> u64 {
-        self.wasted().iter().fold(0, |sum, (_, v)| sum.saturating_add(self.entry(v).size))
+        self.wasted().iter().fold(self.nameless, |sum, (_, v)| sum.saturating_add(self.entry(v).size))
     }
 
     /// Share of the shipped bytes that a container can see, from 0 to 1.
@@ -260,9 +359,11 @@ impl<'a> Model<'a> {
             let entry = &self.layers[at.0][at.1];
             match (entry.kind, &entry.link) {
                 (Kind::File, _) => return Some(at),
-                (Kind::Hardlink, Some(target)) => {
-                    let versions = &self.nodes[self.find(target)?].versions;
-                    at = versions.iter().rev().map(|v| (v.layer, v.entry)).find(|v| *v < at)?;
+                (Kind::Hardlink, _) => {
+                    let versions = &self.nodes[*self.targets.get(&at)?].versions;
+                    let earlier = versions.partition_point(|v| (v.layer, v.entry) < at);
+                    let version = &versions[earlier.checked_sub(1)?];
+                    at = (version.layer, version.entry);
                 }
                 _ => return None,
             }
@@ -277,13 +378,11 @@ fn parent_path(path: &str) -> &str {
 
 fn whiteout(path: &str) -> Option<Whiteout<'_>> {
     let name = path.rsplit('/').next()?.strip_prefix(".wh.")?;
-    let dir = parent_path(path);
     Some(match name {
-        ".wh..opq" => Whiteout::Opaque(dir),
+        ".wh..opq" => Whiteout::Opaque,
         "" => Whiteout::Internal,
         _ if name.starts_with(".wh.") => Whiteout::Internal,
-        _ if dir.is_empty() => Whiteout::Name(name.to_owned()),
-        _ => Whiteout::Name(format!("{dir}/{name}")),
+        _ => Whiteout::Name(name),
     })
 }
 
@@ -307,6 +406,10 @@ mod tests {
 
     fn hardlink(path: &str, target: &str) -> Entry {
         Entry { link: Some(target.into()), ..entry(path, Kind::Hardlink, 0) }
+    }
+
+    fn symlink(path: &str, target: &str) -> Entry {
+        Entry { link: Some(target.into()), ..entry(path, Kind::Symlink, 0) }
     }
 
     fn model(layers: &[Vec<Entry>]) -> Model<'_> {
@@ -361,6 +464,72 @@ mod tests {
     fn unusual_whiteouts_change_nothing() {
         let top = vec![file(".wh.", 0), file(".wh.missing", 0), file(".wh..wh.plnk", 0)];
         assert_eq!(paths(&[vec![file("x", 1)], top]), ["x"]);
+        let layers = [vec![file("wh.plnk", 1), file(".plnk", 1)], vec![file(".wh..wh.plnk", 0)]];
+        assert_eq!(paths(&layers), [".plnk", "wh.plnk"]);
+    }
+
+    #[test]
+    fn content_in_a_whiteout_is_buried() {
+        let layers = [vec![file("x", 1)], vec![file("a/.wh.nope", 999)]];
+        let model = model(&layers);
+        let (node, _) = model.buried().next().unwrap();
+        assert_eq!((model.path(node).as_str(), model.wasted_bytes()), ("a/.wh.nope", 999));
+        assert_eq!(paths(&layers), ["x"]);
+    }
+
+    #[test]
+    fn only_a_directory_can_be_the_root() {
+        for top in [file("", 6), symlink("", "x")] {
+            let size = top.size;
+            let layers = [vec![dir(""), file("keep", 1)], vec![top, file("n", 1)]];
+            assert_eq!(paths(&layers), ["", "keep", "n"]);
+            assert_eq!(model(&layers).wasted_bytes(), size);
+        }
+    }
+
+    #[test]
+    fn paths_lead_through_links_of_the_same_layer() {
+        let base = vec![dir("u"), dir("u/l"), file("u/l/secret", 9)];
+        for (link, target) in [("l", "u/l"), ("l", "/u/l"), ("u/m", "l"), ("u/m", "../../u/./l")] {
+            let below = |name: &str, size| file(&format!("{link}/{name}"), size);
+            let layers = [base.clone(), vec![symlink(link, target), below("secret", 3), below("new", 1)]];
+            assert_eq!(model(&layers).wasted_bytes(), 9);
+            let mut expected = vec!["u", "u/l", "u/l/new", "u/l/secret", link];
+            expected.sort_unstable();
+            assert_eq!(paths(&layers), expected);
+            let layers = [base.clone(), vec![symlink(link, target), below(".wh.secret", 0)]];
+            assert_eq!(model(&layers).wasted_bytes(), 9);
+            // A link from a lower layer is replaced by a directory.
+            let layers = [base.clone(), vec![symlink(link, target)], vec![below("secret", 3)]];
+            assert_eq!(model(&layers).wasted_bytes(), 0);
+            assert!(!paths(&layers).contains(&link.to_owned()));
+        }
+        // The second name of a link is a link. It is gone when its directory was replaced.
+        let start = [symlink("d/l", "/u/l"), hardlink("d/m", "d/l")];
+        let layers = [base.clone(), [&start[..], &[file("d/m/secret", 3)]].concat()];
+        assert_eq!(model(&layers).wasted_bytes(), 9);
+        let layers = [base, [&start[..], &[file("d", 1), dir("d"), file("d/m/secret", 3)]].concat()];
+        assert_eq!(model(&layers).wasted_bytes(), 1);
+    }
+
+    #[test]
+    fn hidden_files_know_the_reason() {
+        let base = vec![dir("a"), file("a/x", 1), file("b", 1)];
+        for (top, path, why) in [
+            (file("a/.wh.x", 0), "a/x", Why::Deleted),
+            (file(".wh.a", 0), "a/x", Why::Deleted),
+            (file("a/.wh..wh..opq", 0), "a/x", Why::Deleted),
+            (file("a/x", 1), "a/x", Why::Replaced),
+            (file("a", 1), "a/x", Why::Replaced),
+            (file("b/new", 1), "b", Why::Replaced),
+            (file("b/.wh.x", 0), "b", Why::Replaced),
+            (file("b/c/.wh..wh..opq", 0), "b", Why::Replaced),
+        ] {
+            let layers = [base.clone(), vec![top]];
+            let model = model(&layers);
+            let version = model.nodes[model.find(path).unwrap()].versions[0];
+            assert_eq!(version.hidden, Some(Hidden { layer: 1, why }), "{path}");
+        }
     }
 
     #[test]
@@ -388,7 +557,11 @@ mod tests {
         assert_eq!(change(&with(vec![file("d/x", 1)]), "d/x"), Some(Change::Modified));
         assert_eq!(change(&with(vec![file("d/.wh.x", 0)]), "d/x"), Some(Change::Deleted));
         assert_eq!(change(&with(vec![dir("d")]), "d"), None);
-        assert_eq!(change(&with(vec![Entry { uid: 1, ..dir("d") }]), "d"), Some(Change::Modified));
+        for changed in
+            [Entry { uid: 1, ..dir("d") }, Entry { gid: 1, ..dir("d") }, Entry { mode: 0, ..dir("d") }]
+        {
+            assert_eq!(change(&with(vec![changed]), "d"), Some(Change::Modified));
+        }
         assert_eq!(change(&with(vec![]), "d/x"), None);
     }
 
@@ -397,7 +570,36 @@ mod tests {
         let base = vec![file("x", 9), hardlink("y", "./x"), hardlink("z", "y")];
         let delete = |names: &[&str]| names.iter().map(|n| file(&format!(".wh.{n}"), 0)).collect();
         assert_eq!(model(&[base.clone(), delete(&["x", "y"])]).wasted_bytes(), 0);
-        assert_eq!(model(&[base, delete(&["x", "y", "z"])]).wasted_bytes(), 9);
+        assert_eq!(model(&[base.clone(), delete(&["x", "y", "z"])]).wasted_bytes(), 9);
+        assert!(model(&[base, delete(&["y"])]).wasted().is_empty());
+        let replaced = [vec![file("x", 9)], vec![hardlink("x", "x")]];
+        assert_eq!(model(&replaced).wasted_bytes(), 0);
+    }
+
+    #[test]
+    fn long_chains_of_links_are_followed_up_to_a_limit() {
+        let mut chain = vec![file("000", 9)];
+        chain.extend((1..MAX_LINKS).map(|n| hardlink(&format!("{n:03}"), &format!("{:03}", n - 1))));
+        assert_eq!(model(&[chain, vec![file(".wh.000", 0)]]).wasted_bytes(), 0);
+    }
+
+    #[test]
+    fn huge_sizes_do_not_overflow() {
+        let files = vec![file("x", u64::MAX), file("y", u64::MAX)];
+        let layers = [files, vec![file(".wh.x", 0), file(".wh.y", 0)]];
+        let model = model(&layers);
+        assert_eq!((model.wasted_bytes(), model.total_bytes()), (u64::MAX, u64::MAX));
+    }
+
+    /// These take minutes if the work grows with the square of the input.
+    #[test]
+    fn hostile_links_and_paths_are_cheap() {
+        let mut links = vec![file("x", 1)];
+        links.extend((0..100_000).map(|n| hardlink(&format!("l{n}"), "x")));
+        assert_eq!(model(&[links, vec![file("x", 1); 100_000]]).wasted_bytes(), 99_999);
+        let mut circle = vec![symlink("a", &"b/../".repeat(800)), symlink("b", "a")];
+        circle.extend((0..100_000).map(|n| file(&format!("a/{n}"), 1)));
+        assert_eq!(model(&[circle]).total_bytes(), 100_000);
     }
 
     #[test]
@@ -425,27 +627,64 @@ mod tests {
         assert_eq!(model(&[vec![file("x", 3)], vec![file("x", 1)]]).efficiency(), 0.25);
     }
 
+    /// Where `path` leads in a directory that has only the entries of one layer.
+    fn resolve(path: &str, own: &BTreeMap<String, usize>, layer: &[Entry]) -> String {
+        let mut pending: Vec<String> = path.rsplit('/').map(str::to_owned).collect();
+        let mut at = Vec::<String>::new();
+        let mut links = 0;
+        while let Some(name) = pending.pop() {
+            if name == ".." {
+                at.pop();
+                continue;
+            }
+            at.push(name);
+            let link = own.get(&at.join("/")).map(|&e| &layer[e]).filter(|e| e.kind == Kind::Symlink);
+            if let Some(link) = link.filter(|_| !pending.is_empty() && links < MAX_LINKS) {
+                links += 1;
+                let target = link.link.as_deref().unwrap();
+                at.pop();
+                if target.starts_with('/') {
+                    at.clear();
+                }
+                pending.extend(target.rsplit('/').filter(|n| !n.is_empty()).map(str::to_owned));
+            }
+        }
+        at.join("/")
+    }
+
     /// Straight from the rules, slow, and sharing no code with the model.
     fn reference(layers: &[Vec<Entry>]) -> BTreeMap<String, (usize, usize)> {
         let mut tree = BTreeMap::<String, (usize, usize)>::new();
         let below = |path: &str, dir: &str| dir.is_empty() || path.starts_with(&format!("{dir}/"));
         for (l, layer) in layers.iter().enumerate() {
-            for entry in layer {
-                let (dir, name) = entry.path.rsplit_once('/').unwrap_or(("", &entry.path));
-                if name == ".wh..wh..opq" {
-                    tree.retain(|path, _| !below(path, dir));
-                } else if let Some(name) = name.strip_prefix(".wh.") {
+            let mut own = BTreeMap::<String, usize>::new();
+            let mut puts = Vec::new();
+            for (e, entry) in layer.iter().enumerate() {
+                let path = resolve(&entry.path, &own, layer);
+                let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
+                own.retain(|other, &mut e| layer[e].kind == Kind::Dir || !below(&path, other));
+                if let Some(name) = name.strip_prefix(".wh.") {
+                    tree.retain(|other, &mut (l, e)| {
+                        layers[l][e].kind == Kind::Dir || !(below(dir, other) || dir == other)
+                    });
                     let gone = if dir.is_empty() { name.to_owned() } else { format!("{dir}/{name}") };
-                    tree.retain(|path, _| *path != gone && !below(path, &gone));
+                    let opaque = name == ".wh..opq";
+                    tree.retain(|path, _| {
+                        if opaque { !below(path, dir) } else { *path != gone && !below(path, &gone) }
+                    });
+                } else {
+                    own.retain(|other, _| entry.kind == Kind::Dir || !below(other, &path));
+                    own.insert(path.clone(), e);
+                    puts.push((path, e));
                 }
             }
-            for (e, entry) in layer.iter().enumerate().filter(|(_, e)| !e.path.contains(".wh.")) {
-                tree.retain(|path, &mut (l, e)| {
-                    let blocks_parent = below(&entry.path, path) && layers[l][e].kind != Kind::Dir;
-                    let lost_parent = below(path, &entry.path) && entry.kind != Kind::Dir;
+            for (new, e) in puts {
+                tree.retain(|path, &mut (l2, e2)| {
+                    let blocks_parent = below(&new, path) && layers[l2][e2].kind != Kind::Dir;
+                    let lost_parent = below(path, &new) && layer[e].kind != Kind::Dir;
                     !blocks_parent && !lost_parent
                 });
-                tree.insert(entry.path.to_string(), (l, e));
+                tree.insert(new, (l, e));
             }
         }
         tree
@@ -453,7 +692,7 @@ mod tests {
 
     fn any_entry() -> impl Strategy<Value = Entry> {
         let names = prop::collection::vec(prop::sample::select(vec!["a", "b"]), 1..4);
-        (names, 0..5, 1..9u64).prop_map(|(names, action, size)| {
+        (names, 0..7, 1..9u64).prop_map(|(names, action, size)| {
             let path = names.join("/");
             match action {
                 0 | 1 => file(&path, size),
@@ -461,15 +700,19 @@ mod tests {
                 3 => {
                     let (last, above) = names.split_last().unwrap();
                     let whiteout = format!(".wh.{last}");
-                    file(&[above, &[whiteout.as_str()]].concat().join("/"), 0)
+                    file(&[above, &[whiteout.as_str()]].concat().join("/"), size - 1)
                 }
-                _ => file(&format!("{path}/.wh..wh..opq"), 0),
+                4 => file(&format!("{path}/.wh..wh..opq"), size - 1),
+                _ => {
+                    let targets = ["a", "b", "/b", "a/b", "../b", "/a/a", "../a/b", "/"];
+                    symlink(&path, targets[size as usize - 1])
+                }
             }
         })
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(2000))]
+        #![proptest_config(ProptestConfig::with_cases(5000))]
 
         #[test]
         fn agrees_with_the_reference_after_every_layer(
