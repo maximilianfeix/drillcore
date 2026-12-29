@@ -4,8 +4,7 @@
 
 use std::{
     collections::HashMap,
-    fs::File,
-    io::{self, BufReader, Read},
+    io::{self, BufReader, Read, Seek},
 };
 
 use crate::{archive::Kind, decode::read_up_to};
@@ -21,7 +20,7 @@ pub trait Skip: Read {
     fn skip(&mut self, bytes: u64) -> io::Result<()>;
 }
 
-impl Skip for BufReader<File> {
+impl<R: Read + Seek> Skip for BufReader<R> {
     /// Can move past the end of the file. The caller has to compare positions with the file size.
     fn skip(&mut self, bytes: u64) -> io::Result<()> {
         self.seek_relative(i64::try_from(bytes).map_err(|_| invalid("a size is too large"))?)
