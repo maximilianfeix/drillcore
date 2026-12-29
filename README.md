@@ -92,19 +92,20 @@ peak memory:
 
 | | Synthetic image, 4.9 GB, 400,000 files | `golang:1.27.5-trixie`, 0.3 GB |
 | --- | --- | --- |
-| drillcore, 20 threads | 0.87 s, 199 MB | 0.48 s, 25 MB |
-| drillcore, 4 threads | 1.42 s, 195 MB | 0.50 s, 24 MB |
-| drillcore, 1 thread | 3.63 s, 194 MB | 1.50 s, 23 MB |
-| dive | 5.08 s, 426 MB | 2.99 s, 65 MB |
-| LayerX, first time | 8.65 s, 1411 MB | 2.74 s, 118 MB |
-| LayerX, image opened before | 4.12 s, 1311 MB | **0.25 s**, 121 MB |
+| drillcore, 20 threads | 1.48 s, 197 MB | 0.53 s, 21 MB |
+| drillcore, 4 threads | 1.88 s, 196 MB | 0.54 s, 21 MB |
+| drillcore, 1 thread | 4.12 s, 196 MB | 1.55 s, 21 MB |
+| dive | 5.24 s, 407 MB | 3.05 s, 67 MB |
+| LayerX, first time | 9.61 s, 1348 MB | 2.71 s, 120 MB |
+| LayerX, image opened before | 4.21 s, 1432 MB | **0.26 s**, 110 MB |
 
 LayerX keeps its results, so it is faster than drillcore when you open a small image again. dive finds only 7 MB of waste
 in the synthetic image instead of 606 MB, because it does not count files that were deleted with their directory.
 
-Measured on an Intel Core Ultra 7 265K in Linux under WSL 2, with the archives already in memory. Reading them from a
-disk was not measured. [`bench/`](bench) has the scripts and [raw results](bench/results), and `sh bench/run.sh` repeats
-everything.
+Measured with the same kind of file as in the releases, on an Intel Core Ultra 7 265K in Linux under WSL 2, with the
+archives already in memory. Reading them from a disk was not measured. A build with glibc is
+[faster](https://github.com/maximilianfeix/drillcore/issues/22). [`bench/`](bench) has the scripts and
+[raw results](bench/results), and `sh bench/run.sh` repeats everything.
 
 ## Limits
 

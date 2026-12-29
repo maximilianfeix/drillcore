@@ -2,7 +2,8 @@
 FROM rust:1.101-slim-trixie AS build
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked
+# The same kind of file as in the releases.
+RUN rustup target add x86_64-unknown-linux-musl && cargo build --release --locked --target x86_64-unknown-linux-musl
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl hyperfine time
@@ -14,6 +15,6 @@ RUN cd /tmp \
  && sha256sum -c sums \
  && for f in *.tar.gz; do tar xzf "$f"; done \
  && find . -type f \( -name dive -o -name layerx \) -exec mv {} /usr/local/bin/ \;
-COPY --from=build /src/target/release/drillcore /usr/local/bin/
+COPY --from=build /src/target/x86_64-unknown-linux-musl/release/drillcore /usr/local/bin/
 COPY bench/measure.sh /
 ENTRYPOINT ["sh", "/measure.sh"]
