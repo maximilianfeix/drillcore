@@ -39,22 +39,37 @@ pub fn looks_like_file(target: &str) -> bool {
 /// Exports `image` to a file without a name, which the system deletes when it is closed.
 pub fn save(image: &str, engine: Option<Engine>) -> Result<File> {
     ensure!(!image.is_empty() && !image.starts_with('-'), "{image:?} is not an image name");
-    let image = &with_tag(image);
+    let names = names(image);
     let candidates = engine.map_or(Engine::value_variants().to_vec(), |engine| vec![engine]);
     for engine in &candidates {
-        if let Some(file) = save_with(engine.command(), image)? {
-            return Ok(file);
+        let mut failed = None;
+        for name in &names {
+            match save_with(engine.command(), name) {
+                Ok(Some(file)) => return Ok(file),
+                Ok(None) => break,
+                Err(e) => failed = failed.or(Some(e)),
+            }
+        }
+        if let Some(error) = failed {
+            return Err(error.context(format!("there is no file {image:?}, and no image that can be used")));
         }
     }
     let names: Vec<_> = candidates.iter().map(|e| e.command()).collect();
     bail!("there is no file {image:?}, and {} is not installed", names.join(" or "))
 }
 
-/// Without a tag, engines would export every image of that name.
-fn with_tag(image: &str) -> String {
+/// What `image` can mean, the most likely first. Without a tag, engines would export every image of that
+/// name. An ID must not get a tag, but short ones look like a name.
+fn names(image: &str) -> Vec<String> {
     let name = image.rsplit('/').next().unwrap_or(image);
-    let is_id = (12..=64).contains(&image.len()) && image.bytes().all(|b| b.is_ascii_hexdigit());
-    if name.contains([':', '@']) || is_id { image.into() } else { format!("{image}:latest") }
+    let tagged = format!("{image}:latest");
+    let is_hex = image.bytes().all(|b| b.is_ascii_hexdigit());
+    match image.len() {
+        _ if name.contains([':', '@']) => vec![image.into()],
+        12..=64 if is_hex => vec![image.into(), tagged],
+        ..12 if is_hex => vec![tagged, image.into()],
+        _ => vec![tagged],
+    }
 }
 
 /// Returns nothing if the engine is not installed.
@@ -90,7 +105,7 @@ fn save_with(engine: &str, image: &str) -> Result<Option<File>> {
         messages.take(4096).read_to_end(&mut text)?;
         let text = String::from_utf8_lossy(&text).split_whitespace().collect::<Vec<_>>().join(" ");
         let reason = if text.is_empty() { status.to_string() } else { text };
-        bail!("there is no file {image:?}, and {engine} cannot export an image of that name: {reason}");
+        bail!("{engine} cannot export {image}: {reason}");
     }
     Ok(Some(archive))
 }
@@ -118,14 +133,15 @@ mod tests {
 
     #[test]
     fn names_without_a_tag_mean_latest() {
-        for (name, full) in [
-            ("nginx", "nginx:latest"),
-            ("localhost:5000/a", "localhost:5000/a:latest"),
-            ("nginx:1", "nginx:1"),
-            ("a@sha256:12", "a@sha256:12"),
-            ("4982316723c1", "4982316723c1"),
+        for (image, all) in [
+            ("nginx", &["nginx:latest"][..]),
+            ("localhost:5000/a", &["localhost:5000/a:latest"]),
+            ("nginx:1", &["nginx:1"]),
+            ("a@sha256:12", &["a@sha256:12"]),
+            ("4982316723c1", &["4982316723c1", "4982316723c1:latest"]),
+            ("b67460d", &["b67460d:latest", "b67460d"]),
         ] {
-            assert_eq!(with_tag(name), full);
+            assert_eq!(names(image), all);
         }
     }
 

@@ -474,6 +474,7 @@ dependencies = [
  "ruzstd",
  "serde",
  "serde_json",
+ "signal-hook",
  "tar",
  "tempfile",
 ]
