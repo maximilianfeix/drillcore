@@ -1,5 +1,6 @@
 //! Command line of drillcore.
 
+<<<<<<< HEAD
 mod cleanup;
 mod commands;
 mod engine;
@@ -146,7 +147,7 @@ fn open(source: Source) -> Result<Image> {
     archive::open_file(export, &selection).with_context(|| format!("cannot use the export of {target}"))
 }
 
-fn model(image: &Image) -> Model<'_> {
+fn model(image: &Image) -> Result<Model<'_>> {
     Model::new(image.layers.iter().map(|l| l.entries.as_slice()))
 }
 
@@ -161,7 +162,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Report { source, json, top, max_wasted, min_efficiency } => {
             let image = open(source)?;
-            let model = model(&image);
+            let model = model(&image)?;
             let printed = commands::report(&image, &model, top, json);
             let violations = commands::violations(&model, max_wasted, min_efficiency);
             violations.iter().for_each(|v| complain(&format!("limit exceeded: {v}")));
@@ -177,18 +178,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Ls { source, path, layer, buried, by_size, json } => {
             let image = open(source)?;
             let options = commands::Listing { layer: layer_index(&image, layer)?, buried, by_size, json };
-            if let Some(hint) = commands::ls(&image, &model(&image), &path, &options)? {
+            if let Some(hint) = commands::ls(&image, &model(&image)?, &path, &options)? {
                 complain(&hint);
             }
         }
         Command::Cat { source, path, layer } => {
             let image = open(source)?;
-            commands::cat(&image, &model(&image), &path, layer_index(&image, layer)?)?;
+            commands::cat(&image, &model(&image)?, &path, layer_index(&image, layer)?)?;
         }
         Command::Extract { source, path, output, layer, force } => {
             let image = open(source)?;
             let layer = layer_index(&image, layer)?;
-            let outcome = commands::extract(&image, &model(&image), &path, &output, layer, force)?;
+            let outcome = commands::extract(&image, &model(&image)?, &path, &output, layer, force)?;
             outcome.failed.iter().for_each(|error| complain(&format!("{error:#}")));
             complain(&format!("{} files written to {}", outcome.files, output.display()));
             if outcome.skipped > 0 {
@@ -199,4 +200,37 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+||||||| 9b50cc2
+fn main() -> Result<()> {
+    let path = std::env::args_os().nth(1).context("usage: drillcore ARCHIVE")?;
+    let image = archive::open(path.as_ref(), &Default::default())?;
+    let model = Model::new(image.layers.iter().map(|l| l.entries.as_slice()));
+    for layer in &image.layers {
+        println!("{:>9} entries  {}", layer.entries.len(), layer.command.escape_debug());
+    }
+    println!(
+        "{} buried files, {} of {} bytes wasted, {:.1} % efficient",
+        model.buried().count(),
+        model.wasted_bytes(),
+        model.total_bytes(),
+        model.efficiency() * 100.0
+    );
+    Ok(())
+=======
+fn main() -> Result<()> {
+    let path = std::env::args_os().nth(1).context("usage: drillcore ARCHIVE")?;
+    let image = archive::open(path.as_ref(), &Default::default())?;
+    let model = Model::new(image.layers.iter().map(|l| l.entries.as_slice()))?;
+    for layer in &image.layers {
+        println!("{:>9} entries  {}", layer.entries.len(), layer.command.escape_debug());
+    }
+    println!(
+        "{} buried files, {} of {} bytes wasted, {:.1} % efficient",
+        model.buried().count(),
+        model.wasted_bytes(),
+        model.total_bytes(),
+        model.efficiency() * 100.0
+    );
+    Ok(())
+>>>>>>> feat/2-visibility-model
 }
