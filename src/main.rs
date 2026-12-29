@@ -1,10 +1,15 @@
 //! Command line of drillcore.
 
+mod cleanup;
 mod commands;
 mod extract;
 mod text;
 
-use std::{io, path::PathBuf, process::ExitCode};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    process::ExitCode,
+};
 
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -101,12 +106,11 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    cleanup::install();
     match run(Cli::parse()) {
         Ok(code) => code,
         // The reader of our output has seen enough, for example `head`.
-        Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) => {
-            ExitCode::SUCCESS
-        }
+        Err(e) if is_broken_pipe(&e) => ExitCode::SUCCESS,
         Err(e) => {
             complain(&format!("error: {e:#}"));
             ExitCode::from(2)
@@ -114,17 +118,22 @@ fn main() -> ExitCode {
     }
 }
 
+fn is_broken_pipe(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+}
+
+/// Prints one line, so that names from the image cannot add lines of their own.
 fn complain(message: &str) {
-    for line in message.lines() {
-        eprintln!("{}", text::printable(line));
-    }
+    // `eprintln` would panic if nobody reads the messages.
+    let _ = writeln!(io::stderr(), "{}", text::printable(message));
 }
 
 fn open(source: Source) -> Result<Image> {
-    archive::open(&source.target, &Selection { platform: source.platform, name: source.image })
+    let selection = Selection { platform: source.platform, name: source.image };
+    archive::open(&source.target, &selection)
 }
 
-fn model(image: &Image) -> Model<'_> {
+fn model(image: &Image) -> Result<Model<'_>> {
     Model::new(image.layers.iter().map(|l| l.entries.as_slice()))
 }
 
@@ -139,33 +148,41 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Report { source, json, top, max_wasted, min_efficiency } => {
             let image = open(source)?;
-            let model = model(&image);
-            commands::report(&image, &model, top, json)?;
+            let model = model(&image)?;
+            let printed = commands::report(&image, &model, top, json);
             let violations = commands::violations(&model, max_wasted, min_efficiency);
             violations.iter().for_each(|v| complain(&format!("limit exceeded: {v}")));
-            return Ok(if violations.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) });
+            if let Some(e) = printed.as_ref().err().filter(|e| !is_broken_pipe(e)) {
+                complain(&format!("error: the report is incomplete: {e:#}"));
+            }
+            // The limits count even if nobody reads the report to its end.
+            if !violations.is_empty() {
+                return Ok(ExitCode::from(1));
+            }
+            printed?;
         }
         Command::Ls { source, path, layer, buried, by_size, json } => {
             let image = open(source)?;
             let options = commands::Listing { layer: layer_index(&image, layer)?, buried, by_size, json };
-            commands::ls(&image, &model(&image), &path, &options)?;
+            if let Some(hint) = commands::ls(&image, &model(&image)?, &path, &options)? {
+                complain(&hint);
+            }
         }
         Command::Cat { source, path, layer } => {
             let image = open(source)?;
-            commands::cat(&image, &model(&image), &path, layer_index(&image, layer)?)?;
+            commands::cat(&image, &model(&image)?, &path, layer_index(&image, layer)?)?;
         }
         Command::Extract { source, path, output, layer, force } => {
             let image = open(source)?;
             let layer = layer_index(&image, layer)?;
-            let outcome = commands::extract(&image, &model(&image), &path, &output, layer, force)?;
-            for (path, error) in &outcome.failed {
-                complain(&format!("/{path}: {error:#}"));
-            }
-            eprintln!("{} files written to {}", outcome.files, output.display());
+            let outcome = commands::extract(&image, &model(&image)?, &path, &output, layer, force)?;
+            outcome.failed.iter().for_each(|error| complain(&format!("{error:#}")));
+            complain(&format!("{} files written to {}", outcome.files, output.display()));
             if outcome.skipped > 0 {
-                eprintln!("{} links or special files skipped", outcome.skipped);
+                complain(&format!("{} links or special files skipped", outcome.skipped));
             }
-            ensure!(outcome.failed.is_empty(), "{} files could not be written", outcome.failed.len());
+            let hint = if outcome.existing > 0 { ", use --force to replace existing files" } else { "" };
+            ensure!(outcome.failed.is_empty(), "the extraction is incomplete{hint}");
         }
     }
     Ok(ExitCode::SUCCESS)

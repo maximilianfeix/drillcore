@@ -1,11 +1,11 @@
 //! Writes files from an image to disk without trusting any name in it.
 //!
-//! Links are never created, and existing links below the destination are never followed, so nothing
+//! Symbolic links are never created, and existing links below the destination are never followed, so nothing
 //! can be written elsewhere. Owner and special mode bits are not restored.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    fs::{self, OpenOptions},
+    fs,
     io::{self, Read},
     path::{Path, PathBuf},
 };
@@ -15,14 +15,19 @@ use drillcore::{
     archive::{Image, Kind},
     model::{Model, Version},
 };
+use tempfile::{Builder, NamedTempFile};
+
+use crate::cleanup::unfinished;
 
 #[derive(Default)]
 pub struct Outcome {
     pub files: usize,
     /// Symbolic links, devices and other things that have no content.
     pub skipped: usize,
-    /// Path in the image and what went wrong
-    pub failed: Vec<(String, anyhow::Error)>,
+    /// Files that exist and may not be replaced
+    pub existing: usize,
+    /// What went wrong, with the path in the image. This includes existing files.
+    pub failed: Vec<anyhow::Error>,
 }
 
 /// Writes `selected` below `dest`. Paths start with the last component of `base`.
@@ -32,11 +37,11 @@ pub fn extract(
     selected: &[(usize, &Version)],
     base: usize,
     dest: &Path,
-    force: bool,
+    replace: bool,
 ) -> Result<Outcome> {
     fs::create_dir_all(dest).with_context(|| format!("cannot create {}", dest.display()))?;
     let above = model.path(model.nodes[base].parent);
-    let mut target = Target { dest, force, checked: HashSet::new() };
+    let mut target = Target::new(dest, replace);
     let mut outcome = Outcome::default();
     // Several hard links can share one content.
     let mut wanted: BTreeMap<(usize, usize), Vec<(String, u32)>> = BTreeMap::new();
@@ -46,37 +51,29 @@ pub fn extract(
         match (entry.kind, model.content(version)) {
             (Kind::Dir, _) => {
                 if let Err(error) = target.dir(relative(&path, &above)) {
-                    outcome.failed.push((path, error));
+                    outcome.failed.push(error.context(format!("/{path}")));
                 }
             }
             (_, Some(content)) => wanted.entry(content).or_default().push((path, entry.mode)),
-            (Kind::Hardlink, None) => outcome.failed.push((path, anyhow!("the link leads nowhere"))),
+            (Kind::Hardlink, None) => outcome.failed.push(anyhow!("/{path}: the link leads nowhere")),
             _ => outcome.skipped += 1,
         }
     }
     for layer in 0..image.layers.len() {
         let entries: BTreeSet<usize> =
             wanted.range((layer, 0)..=(layer, usize::MAX)).map(|((_, entry), _)| *entry).collect();
-        image.read_entries(layer, &entries, |entry, content| {
-            let mut first: Option<PathBuf> = None;
-            for (path, mode) in &wanted[&(layer, entry)] {
-                let written = match &first {
-                    None => target.file(relative(path, &above), *mode, content),
-                    Some(first) => fs::File::open(first)
-                        .map_err(Into::into)
-                        .and_then(|mut copy| target.file(relative(path, &above), *mode, &mut copy)),
-                };
-                match written {
-                    Ok(file) => {
-                        outcome.files += 1;
-                        first.get_or_insert(file);
-                    }
-                    Err(error) => outcome.failed.push((path.clone(), error)),
-                }
-            }
+        let mut missing: usize = entries.iter().map(|&entry| wanted[&(layer, entry)].len()).sum();
+        let read = image.read_entries(layer, &entries, |entry, content| {
+            let paths = &wanted[&(layer, entry)];
+            missing -= paths.len();
+            target.files(paths, &above, content, &mut outcome);
             Ok(())
-        })?;
+        });
+        if let Err(error) = read {
+            outcome.failed.push(error.context(format!("{missing} files are missing")));
+        }
     }
+    outcome.existing = target.existing;
     Ok(outcome)
 }
 
@@ -86,12 +83,48 @@ fn relative<'a>(path: &'a str, above: &str) -> &'a str {
 
 struct Target<'a> {
     dest: &'a Path,
-    force: bool,
+    replace: bool,
     /// Directories below `dest` that exist and are not links.
     checked: HashSet<PathBuf>,
+    /// Files from this run. Some systems do not tell `README` from `readme`.
+    written: HashSet<Identity>,
+    existing: usize,
 }
 
-impl Target<'_> {
+impl<'a> Target<'a> {
+    fn new(dest: &'a Path, replace: bool) -> Self {
+        Self { dest, replace, checked: HashSet::new(), written: HashSet::new(), existing: 0 }
+    }
+
+    /// Writes one content to all `paths`, as hard links from the second on. Copies would let a small
+    /// image with many links fill the disk.
+    fn files(&mut self, paths: &[(String, u32)], above: &str, content: &mut dyn Read, outcome: &mut Outcome) {
+        let mut first: Option<PathBuf> = None;
+        // The content can be read only once.
+        let mut content = Some(content);
+        for (path, mode) in paths {
+            let mut write = || {
+                let path = relative(path, above);
+                let file = self.prepare(path)?;
+                if let Some(first) = &first {
+                    link(first, &file)?;
+                } else {
+                    let output = create(&file, *mode)?;
+                    copy(content.take().context("the content cannot be read again")?, output, &file)?;
+                }
+                self.written.insert(identity(path, &fs::symlink_metadata(&file)?));
+                Ok(file)
+            };
+            match write() {
+                Ok(file) => {
+                    outcome.files += 1;
+                    first.get_or_insert(file);
+                }
+                Err(error) => outcome.failed.push(anyhow::Error::context(error, format!("/{path}"))),
+            }
+        }
+    }
+
     fn dir(&mut self, path: &str) -> Result<PathBuf> {
         let mut dir = self.dest.to_owned();
         for name in path.split('/').filter(|name| !name.is_empty()) {
@@ -110,33 +143,76 @@ impl Target<'_> {
         Ok(dir)
     }
 
-    fn file(&mut self, path: &str, mode: u32, content: &mut dyn Read) -> Result<PathBuf> {
+    /// Creates the directory for a file and checks that the file may be written.
+    fn prepare(&mut self, path: &str) -> Result<PathBuf> {
         let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
         check_name(name, cfg!(windows))?;
         let file = self.dir(above)?.join(name);
-        if self.force && fs::symlink_metadata(&file).is_ok_and(|found| !found.is_dir()) {
-            fs::remove_file(&file)?;
-        }
-        let mut options = OpenOptions::new();
-        // This also refuses to write through a link.
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode & 0o777);
-        #[cfg(not(unix))]
-        let _ = mode;
-        let mut output = match options.open(&file) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && !self.force => {
-                bail!("{} exists, use --force to replace it", file.display())
+        if let Ok(found) = fs::symlink_metadata(&file) {
+            ensure!(!found.is_dir(), "{} is a directory", file.display());
+            ensure!(
+                !self.written.contains(&identity(path, &found)),
+                "the names of two files differ only in upper and lower case"
+            );
+            if !self.replace {
+                self.existing += 1;
+                bail!("{} exists", file.display());
             }
-            result => result.with_context(|| format!("cannot create {}", file.display()))?,
-        };
-        if let Err(error) = io::copy(content, &mut output) {
-            drop(output);
-            let _ = fs::remove_file(&file);
-            return Err(error).with_context(|| format!("cannot write {}", file.display()));
         }
         Ok(file)
     }
+}
+
+#[cfg(unix)]
+type Identity = (u64, u64);
+
+#[cfg(unix)]
+fn identity(_: &str, file: &fs::Metadata) -> Identity {
+    use std::os::unix::fs::MetadataExt;
+    (file.dev(), file.ino())
+}
+
+#[cfg(not(unix))]
+type Identity = String;
+
+#[cfg(not(unix))]
+fn identity(path: &str, _: &fs::Metadata) -> Identity {
+    path.to_lowercase()
+}
+
+/// Starts a file under a temporary name. The real name appears when the content is complete.
+fn create(file: &Path, mode: u32) -> Result<NamedTempFile> {
+    let mut builder = Builder::new();
+    builder.prefix(".drillcore-");
+    #[cfg(unix)]
+    let builder = builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(mode & 0o777));
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut unfinished = unfinished();
+    let output = builder
+        .tempfile_in(file.parent().unwrap_or(file))
+        .with_context(|| format!("cannot create {}", file.display()))?;
+    unfinished.file = Some(output.path().to_owned());
+    Ok(output)
+}
+
+fn copy(content: &mut dyn Read, mut output: NamedTempFile, file: &Path) -> Result<()> {
+    let copied = io::copy(content, &mut output);
+    let mut unfinished = unfinished();
+    unfinished.file = None;
+    // An error deletes the temporary file.
+    copied
+        .and_then(|_| Ok(output.persist(file)?))
+        .with_context(|| format!("cannot write {}", file.display()))?;
+    Ok(())
+}
+
+fn link(first: &Path, file: &Path) -> Result<()> {
+    let dir = file.parent().unwrap_or(file);
+    let linked = Builder::new().prefix(".drillcore-").make_in(dir, |path| fs::hard_link(first, path));
+    linked
+        .and_then(|link| Ok(link.persist(file)?))
+        .with_context(|| format!("cannot link {} to {}", file.display(), first.display()))
 }
 
 /// Accepts names that stay inside their directory and mean a normal file on this system.
@@ -182,16 +258,66 @@ mod tests {
     #[test]
     fn files_are_replaced_only_with_force() {
         let dest = tempfile::tempdir().unwrap();
-        let write = |force, text: &str| {
-            let mut target = Target { dest: dest.path(), force, checked: HashSet::new() };
-            target.file("d/x", 0o644, &mut text.as_bytes())
-        };
-        write(false, "one").unwrap();
-        assert!(write(false, "two").unwrap_err().to_string().contains("--force"));
-        assert_eq!(fs::read_to_string(write(true, "three").unwrap()).unwrap(), "three");
-        let mut target = Target { dest: dest.path(), force: true, checked: HashSet::new() };
-        assert!(target.file("d", 0o644, &mut &b""[..]).is_err());
-        assert!(target.file("d/x/y", 0o644, &mut &b""[..]).is_err());
+        let read = || fs::read_to_string(dest.path().join("d/x")).unwrap();
+        write(&mut Target::new(dest.path(), false), &["d/x"], &b"one"[..]).unwrap();
+        let mut target = Target::new(dest.path(), false);
+        assert!(write(&mut target, &["d/x"], &b"two"[..]).unwrap_err().contains("exists"));
+        assert_eq!((read().as_str(), target.existing), ("one", 1));
+        let mut target = Target::new(dest.path(), true);
+        write(&mut target, &["d/x"], &b"three"[..]).unwrap();
+        assert_eq!(read(), "three");
+        assert!(write(&mut target, &["d"], &b""[..]).is_err());
+        assert!(write(&mut target, &["d/x/y"], &b""[..]).is_err());
+        assert!(write(&mut target, &["d/x"], &b""[..]).unwrap_err().contains("upper and lower case"));
+    }
+
+    fn write(target: &mut Target, paths: &[&str], mut content: impl Read) -> Result<usize, String> {
+        let paths: Vec<_> = paths.iter().map(|p| (p.to_string(), 0o4755)).collect();
+        let mut outcome = Outcome::default();
+        target.files(&paths, "", &mut content, &mut outcome);
+        let failed: Vec<_> = outcome.failed.iter().map(|e| format!("{e:#}\n")).collect();
+        if failed.is_empty() { Ok(outcome.files) } else { Err(failed.concat()) }
+    }
+
+    #[test]
+    fn a_file_is_complete_or_not_there() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("broken"))
+            }
+        }
+        let dest = tempfile::tempdir().unwrap();
+        write(&mut Target::new(dest.path(), true), &["a"], &b"old"[..]).unwrap();
+        let half = (&b"half"[..]).chain(Broken);
+        let error = write(&mut Target::new(dest.path(), true), &["a", "b"], half).unwrap_err();
+        assert!(error.contains("/a: cannot write") && error.contains("/b: the content"), "{error}");
+        let files: Vec<_> = fs::read_dir(dest.path()).unwrap().map(|f| f.unwrap().file_name()).collect();
+        assert_eq!(files, ["a"]);
+        assert_eq!(fs::read(dest.path().join("a")).unwrap(), b"old");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_that_differ_only_in_case_can_be_replaced() {
+        let dest = tempfile::tempdir().unwrap();
+        for _ in 0..2 {
+            let mut target = Target::new(dest.path(), true);
+            assert_eq!(write(&mut target, &["a"], &b"1"[..]), Ok(1));
+            assert_eq!(write(&mut target, &["A"], &b"2"[..]), Ok(1));
+        }
+        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn hard_links_share_the_content() {
+        let dest = tempfile::tempdir().unwrap();
+        for _ in 0..2 {
+            assert_eq!(write(&mut Target::new(dest.path(), true), &["a", "d/b"], &b"1"[..]), Ok(2));
+        }
+        fs::write(dest.path().join("a"), "2").unwrap();
+        assert_eq!(fs::read_to_string(dest.path().join("d/b")).unwrap(), "2");
+        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 2);
     }
 
     #[cfg(unix)]
@@ -201,9 +327,9 @@ mod tests {
         fs::write(outside.path().join("x"), "safe").unwrap();
         std::os::unix::fs::symlink(outside.path(), dest.path().join("dir")).unwrap();
         std::os::unix::fs::symlink(outside.path().join("x"), dest.path().join("x")).unwrap();
-        let mut target = Target { dest: dest.path(), force: true, checked: HashSet::new() };
-        assert!(target.file("dir/x", 0o644, &mut &b"bad"[..]).is_err());
-        target.file("x", 0o4755, &mut &b"new"[..]).unwrap();
+        let mut target = Target::new(dest.path(), true);
+        assert!(write(&mut target, &["dir/x"], &b"bad"[..]).is_err());
+        write(&mut target, &["x"], &b"new"[..]).unwrap();
         assert_eq!(fs::read_to_string(outside.path().join("x")).unwrap(), "safe");
         let mode = std::os::unix::fs::PermissionsExt::mode(
             &fs::metadata(dest.path().join("x")).unwrap().permissions(),

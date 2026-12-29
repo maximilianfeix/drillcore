@@ -3,10 +3,13 @@
 use std::{
     collections::{BTreeSet, HashMap},
     fmt,
-    fs::{self, File},
+    fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -87,6 +90,7 @@ pub struct Entry {
 
 impl Image {
     /// Reads the layer once and calls `read` with the index and the content of each wanted entry.
+    /// Reading the content of a sparse file fails.
     pub fn read_entries(
         &self,
         layer: usize,
@@ -100,11 +104,14 @@ impl Image {
             for index in 0..=last {
                 let header = tarball.next_entry()?.context("an entry is missing")?;
                 if wanted.contains(&index) {
-                    ensure!(!header.sparse, "reading sparse files is not supported");
-                    read(index, &mut tarball.content())?;
+                    if header.sparse {
+                        read(index, &mut Unsupported)?;
+                    } else {
+                        read(index, &mut tarball.content())?;
+                    }
                 }
             }
-            Ok(())
+            anyhow::Ok(())
         })()
         .with_context(|| format!("cannot read from layer {}", layer + 1))
     }
@@ -112,7 +119,15 @@ impl Image {
 
 /// Reads the image at `path` and the file list of every layer.
 pub fn open(path: &Path, selection: &Selection) -> Result<Image> {
-    let source = Source::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let source = if path.is_dir() {
+        path.canonicalize().map(Source::Dir).map_err(Into::into)
+    } else {
+        Source::open(path)
+    };
+    load(source.with_context(|| format!("cannot open {}", path.display()))?, selection)
+}
+
+fn load(source: Source, selection: &Selection) -> Result<Image> {
     let chosen = choose(source.candidates()?, selection)?;
     ensure!(chosen.layers.len() <= MAX_LAYERS, "the image has more than {MAX_LAYERS} layers");
     let commands =
@@ -192,9 +207,8 @@ pub fn normalize(path: &str) -> String {
 #[derive(Debug)]
 enum Source {
     Tar {
-        file: PathBuf,
+        file: Arc<File>,
         blobs: HashMap<String, Blob>,
-        _unpacked: Option<tempfile::TempPath>,
     },
     /// The path has no links in it.
     Dir(PathBuf),
@@ -206,33 +220,80 @@ struct Blob {
     size: u64,
 }
 
+/// Part of a file. It has its own position, so several threads can read from one file.
+struct Part {
+    file: Arc<File>,
+    offset: u64,
+    left: u64,
+}
+
+impl Part {
+    fn whole(file: &Arc<File>) -> io::Result<Self> {
+        Ok(Self { file: file.clone(), offset: 0, left: file.metadata()?.len() })
+    }
+}
+
+impl Read for Part {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let wanted = usize::try_from(self.left).unwrap_or(usize::MAX).min(buffer.len());
+        let buffer = &mut buffer[..wanted];
+        #[cfg(unix)]
+        let read = std::os::unix::fs::FileExt::read_at(&*self.file, buffer, self.offset)?;
+        #[cfg(windows)]
+        let read = std::os::windows::fs::FileExt::seek_read(&*self.file, buffer, self.offset)?;
+        self.offset += read as u64;
+        self.left -= read as u64;
+        Ok(read)
+    }
+}
+
+impl Seek for Part {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        // The tar reader only skips forward.
+        let SeekFrom::Current(distance) = to else { return Err(io::ErrorKind::Unsupported.into()) };
+        let offset = self.offset.checked_add_signed(distance).ok_or(io::ErrorKind::InvalidInput)?;
+        self.left = self.left.saturating_add(self.offset).saturating_sub(offset);
+        self.offset = offset;
+        Ok(offset)
+    }
+}
+
+struct Unsupported;
+
+impl Read for Unsupported {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "reading sparse files is not supported"))
+    }
+}
+
 impl Source {
     fn open(path: &Path) -> Result<Self> {
-        if path.is_dir() {
-            return Ok(Self::Dir(path.canonicalize()?));
-        }
-        let mut magic = Vec::new();
-        File::open(path)?.take(4).read_to_end(&mut magic)?;
-        if !decode::is_compressed(&magic) {
-            return Self::index_tar(path.to_owned(), None);
-        }
-        let compressed = || io::Result::Ok(BufReader::new(File::open(path)?));
-        // Most wrong files are noticed here, before anything is written.
-        Tarball::new(decode::decoder(compressed()?)?).next_entry().context("not a tar archive")?;
-        // Blobs are read by offset and in parallel, which needs an uncompressed file.
-        let mut plain = tempfile::NamedTempFile::with_prefix("drillcore-")?;
-        let limit = expansion_limit(fs::metadata(path)?.len());
-        let written = io::copy(&mut decode::decoder(compressed()?)?.take(limit), &mut plain)?;
-        ensure!(written < limit, "the archive expands to more than {MAX_EXPANSION} times its size");
-        let unpacked = plain.into_temp_path();
-        Self::index_tar(unpacked.to_path_buf(), Some(unpacked))
+        Self::archive(File::open(path)?)
     }
 
-    fn index_tar(path: PathBuf, unpacked: Option<tempfile::TempPath>) -> Result<Self> {
-        let file = File::open(&path)?;
+    fn archive(file: File) -> Result<Self> {
+        let file = Arc::new(file);
+        let mut magic = Vec::new();
+        Part::whole(&file)?.take(4).read_to_end(&mut magic)?;
+        if !decode::is_compressed(&magic) {
+            return Self::index_tar(file);
+        }
+        let decoded = || decode::decoder(BufReader::new(Part::whole(&file)?));
+        // Most wrong files are noticed here, before anything is written.
+        Tarball::new(decoded()?).next_entry().context("not a tar archive")?;
+        // Blobs are read by offset and in parallel, which needs an uncompressed file. This one has no
+        // name, so the system deletes it as soon as it is closed.
+        let mut plain = tempfile::tempfile()?;
+        let limit = expansion_limit(file.metadata()?.len());
+        let written = io::copy(&mut decoded()?.take(limit), &mut plain)?;
+        ensure!(written < limit, "the archive expands to more than {MAX_EXPANSION} times its size");
+        Self::index_tar(Arc::new(plain))
+    }
+
+    fn index_tar(file: Arc<File>) -> Result<Self> {
         let length = file.metadata()?.len();
         let (mut blobs, mut links) = (HashMap::new(), Vec::new());
-        let mut tarball = Tarball::new(BufReader::new(file));
+        let mut tarball = Tarball::new(BufReader::new(Part::whole(&file)?));
         let mut first = true;
         while let Some(header) = tarball
             .next_entry()
@@ -263,33 +324,29 @@ impl Source {
                 blobs.insert(name, blob);
             }
         }
-        Ok(Self::Tar { file: path, blobs, _unpacked: unpacked })
+        Ok(Self::Tar { file, blobs })
     }
 
-    fn blob(&self, name: &str) -> Result<BufReader<io::Take<File>>> {
-        let (file, size) = match self {
+    fn blob(&self, name: &str) -> Result<BufReader<Part>> {
+        let part = match self {
             Self::Dir(root) => {
                 // Names and links in the layout must not lead to other files of the user.
                 // A name such as `//server/share` must be refused before the system looks for it.
                 ensure!(is_plain(name), "invalid name {name:?}");
                 let path = root.join(name).canonicalize().with_context(|| format!("{name} is missing"))?;
                 ensure!(path.starts_with(root) && path.is_file(), "{name} is not a file in the layout");
-                let file = File::open(path)?;
-                let size = file.metadata()?.len();
-                (file, size)
+                Part::whole(&Arc::new(File::open(path)?))?
             }
-            Self::Tar { file, blobs, .. } => {
+            Self::Tar { file, blobs } => {
                 let blob = blobs.get(name).with_context(|| format!("{name} is missing"))?;
-                let mut file = File::open(file)?;
-                file.seek(SeekFrom::Start(blob.offset))?;
-                (file, blob.size)
+                Part { file: file.clone(), offset: blob.offset, left: blob.size }
             }
         };
-        Ok(BufReader::with_capacity(256 << 10, file.take(size)))
+        Ok(BufReader::with_capacity(256 << 10, part))
     }
 
     fn size(&self, name: &str) -> Result<u64> {
-        Ok(self.blob(name)?.get_ref().limit())
+        Ok(self.blob(name)?.get_ref().left)
     }
 
     fn layer(&self, name: &str) -> Result<Box<dyn Read + Send + '_>> {

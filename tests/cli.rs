@@ -49,7 +49,35 @@ fn limits_set_the_exit_code() {
     run(&image, "report", &["--max-wasted", "6", "--min-efficiency", "57"]).success();
     run(&image, "report", &["--max-wasted", "5"]).code(1).stderr(contains("6 bytes wasted, allowed are 5"));
     run(&image, "report", &["--min-efficiency", "58%"]).code(1).stderr(contains("required is 58 %"));
+    let exact = [tar(&[File("a", b"1234")]), tar(&[File("a", b"1")])];
+    run(&write(&docker_archive(&exact)), "report", &["--min-efficiency", "20"]).success();
     run(&image, "report", &["--max-wasted", "x"]).code(2);
+}
+
+#[test]
+fn limits_count_even_if_the_output_is_not_read() {
+    let image = image();
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("drillcore"))
+        .args(["report", image.path().to_str().unwrap(), "--max-wasted", "5"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn nobody_has_to_read_the_messages() {
+    let image = image();
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("drillcore"))
+        .args(["report", image.path().to_str().unwrap(), "--max-wasted", "5"])
+        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    assert_eq!(child.wait().unwrap().code(), Some(1));
 }
 
 #[test]
@@ -67,6 +95,24 @@ fn ls_filters_by_state_and_layer() {
     run(&image, "ls", &["--buried"]).stdout(contains("/app/config  (layer 1, replaced by layer 2)"));
     run(&image, "ls", &["--layer", "3"]).code(2).stderr(contains("layers 1 to 2"));
     run(&image, "ls", &["/nope"]).code(2).stderr(contains("no layer contains /nope"));
+    run(&image, "ls", &["app/key"])
+        .success()
+        .stdout("")
+        .stderr(contains("layer 1 has it, deleted by layer 2"));
+}
+
+#[test]
+fn links_and_unlisted_directories_are_explained() {
+    let layers =
+        [tar(&[Symlink("bin", "usr/bin\nforged"), File("dir/x", b"1")]), tar(&[File(".wh.dir", b"")])];
+    let (image, dest) = (write(&docker_archive(&layers)), tempdir().unwrap());
+    let link = || contains("/bin is a symbolic link to usr/bin\\u{a}forged").and(contains("\nforged").not());
+    run(&image, "cat", &["/bin/sh"]).code(2).stderr(link());
+    let output = ["-o", dest.path().to_str().unwrap()];
+    run(&image, "extract", &[&["/bin"], &output[..]].concat()).code(2).stderr(link());
+    run(&image, "extract", &[&["/dir"], &output[..]].concat())
+        .code(2)
+        .stderr(contains("layer 1 has /dir/x, deleted by layer 2, use --layer 1"));
 }
 
 #[test]
@@ -99,11 +145,26 @@ fn extract_writes_a_directory() {
 }
 
 #[test]
+fn one_bad_file_does_not_stop_the_extraction() {
+    let layer = tar(&[File("a", b"1"), Sparse("s"), Dir("d."), File("z", b"2")]);
+    let (image, dest) = (write(&docker_archive(&[layer])), tempdir().unwrap());
+    let result = run(&image, "extract", &["/", "-o", dest.path().to_str().unwrap()]).code(2);
+    let result =
+        result.stderr(contains("reading sparse files is not supported").and(contains("2 files written")));
+    if cfg!(windows) {
+        result.stderr(contains("/d.: Windows does not allow the name"));
+    }
+    assert_eq!(fs::read_to_string(dest.path().join("z")).unwrap(), "2");
+    run(&image, "cat", &["s"]).code(2).stderr(contains("sparse"));
+}
+
+#[test]
 fn hostile_names_cannot_leave_the_destination_or_reach_the_terminal() {
     let layer = tar(&[
         File("../../up", b"1"),
         File("/abs", b"2"),
         Symlink("out", "../.."),
+        // This leads through the link above, but only inside the image.
         File("out/file", b"3"),
         File("esc\x1b[2J", b"4"),
     ]);
@@ -112,7 +173,7 @@ fn hostile_names_cannot_leave_the_destination_or_reach_the_terminal() {
     let _ = run(&image, "extract", &["/", "-o", dest.to_str().unwrap()]);
     assert_eq!(fs::read_to_string(dest.join("up")).unwrap(), "1");
     assert_eq!(fs::read_to_string(dest.join("abs")).unwrap(), "2");
-    assert_eq!(fs::read_to_string(dest.join("out/file")).unwrap(), "3");
+    assert_eq!(fs::read_to_string(dest.join("file")).unwrap(), "3");
     let entries = |dir: &Path| fs::read_dir(dir).unwrap().count();
     assert_eq!((entries(outer.path()), entries(&outer.path().join("a"))), (1, 1));
     for args in [&[][..], &["--json"]] {
