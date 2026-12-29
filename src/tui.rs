@@ -720,11 +720,11 @@ mod tests {
     fn files_can_be_read_in_any_version() {
         with_app(|t| {
             t.type_text("3/motd");
-            t.press(&[KeyCode::Enter, KeyCode::Down, KeyCode::Enter]);
+            t.press(&[KeyCode::Enter, KeyCode::Enter]);
             t.shows(&["/etc/motd from layer 1", "hello", "\\u{1b}[2Jworld"]);
             t.press(&[KeyCode::Esc, KeyCode::Esc]);
             t.type_text("1/tool");
-            t.press(&[KeyCode::Enter, KeyCode::End, KeyCode::Enter]);
+            t.press(&[KeyCode::Enter, KeyCode::Enter]);
             t.shows(&["00000000  00 01 02"]);
             t.press(&[KeyCode::End, KeyCode::PageDown, KeyCode::Right, KeyCode::Left, KeyCode::Esc]);
             t.press(&[KeyCode::Esc]);

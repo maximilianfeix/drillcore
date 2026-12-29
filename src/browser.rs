@@ -94,9 +94,15 @@ impl<'m> Browser<'m> {
         self.refresh();
     }
 
+    /// Shows only what matches and moves to the first match.
     pub fn set_filter(&mut self, filter: &str) {
         self.filter = filter.to_owned();
         self.refresh();
+        let filter = filter.to_lowercase();
+        let hit = |row: &Row| self.model.nodes[row.node].name.to_lowercase().contains(&filter);
+        if !filter.is_empty() {
+            self.cursor = self.rows.iter().position(hit).unwrap_or(0);
+        }
     }
 
     pub fn toggle_sort(&mut self) {
