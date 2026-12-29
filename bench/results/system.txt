@@ -1,0 +1,8 @@
+model name	: Intel(R) Core(TM) Ultra 7 265K
+threads: 20
+MemTotal:       16102564 kB
+Linux 6.6.87.2-microsoft-standard-WSL2
+drillcore 0.1.0-dev
+dive 0.13.1
+layerx version 1.7.0 (commit 5a5207bf3db1dc47c367d0713927e3144e9515a5, built 2026-12-15T03:50:25Z)
+hyperfine 1.19.0

@@ -1,0 +1,125 @@
+{
+  "schema": 1,
+  "image": "drillcore-bench-image:latest",
+  "platform": "linux/amd64",
+  "stored_bytes": 4872167326,
+  "total_bytes": 4932935724,
+  "wasted_bytes": 606155240,
+  "efficiency": 0.877120790962084,
+  "layers": [
+    {
+      "layer": 1,
+      "command": "# debian.sh --arch 'amd64' out/ 'trixie' '@1797552000'",
+      "entries": 3274,
+      "stored_bytes": 29929815,
+      "total_bytes": 79106225,
+      "wasted_bytes": 1864969
+    },
+    {
+      "layer": 2,
+      "command": "RUN set -eux; \tapt-get update; \tapt-get install -y --no-install-recommends \t\tca-certificates \t\tnetbase \t\ttzdata \t; \tapt-get dist-clean",
+      "entries": 546,
+      "stored_bytes": 1249913,
+      "total_bytes": 3659989,
+      "wasted_bytes": 1819953
+    },
+    {
+      "layer": 3,
+      "command": "RUN set -eux; \t\tsavedAptMark=\"$(apt-mark showmanual)\"; \tapt-get update; \tapt-get install -y --no-install-recommends \t\tdpkg-dev \t\tg++ \t\tgcc \t\tgnupg \t\tlibbluetooth-dev \t\tlibbz2-dev \t\tlibc6-dev \t\tlibdb-dev \t\tlibffi-dev \t\tlibgdbm-dev \t\tliblzma-dev \t\tlibncursesw5-dev \t\tlibreadline-dev \t\tlibsqlite3-dev \t\tlibssl-dev \t\tmake \t\ttk-dev \t\tuuid-dev \t\twget \t\txz-utils \t\tzlib1g-dev \t; \t\twget -O python.tar.xz \"https://www.python.org/ftp/python/${PYTHON_VERSION%%[a-z]*}/Python-$PYTHON_VERSION.tar.xz\"; \techo \"$PYTHON_SHA256 *python.tar.xz\" | sha256sum -c -; \twget -O python.tar.xz.asc \"https://www.python.org/ftp/python/${PYTHON_VERSION%%[a-z]*}/Python-$PYTHON_VERSION.tar.xz.asc\"; \tGNUPGHOME=\"$(mktemp -d)\"; export GNUPGHOME; \tgpg --batch --keyserver hkps://keys.openpgp.org --recv-keys \"$GPG_KEY\"; \tgpg --batch --verify python.tar.xz.asc python.tar.xz; \tgpgconf --kill all; \trm -rf \"$GNUPGHOME\" python.tar.xz.asc; \tmkdir -p /usr/src/python; \ttar --extract --directory /usr/src/python --strip-components=1 --file python.tar.xz; \trm python.tar.xz; \t\tcd /usr/src/python; \tgnuArch=\"$(dpkg-architecture --query DEB_BUILD_GNU_TYPE)\"; \t./configure \t\t--build=\"$gnuArch\" \t\t--enable-loadable-sqlite-extensions \t\t--enable-optimizations \t\t--enable-option-checking=fatal \t\t--enable-shared \t\t$(test \"${gnuArch%%-*}\" != 'riscv64' && echo '--with-lto') \t\t--with-ensurepip \t; \tnproc=\"$(nproc)\"; \tEXTRA_CFLAGS=\"$(dpkg-buildflags --get CFLAGS)\"; \tLDFLAGS=\"$(dpkg-buildflags --get LDFLAGS)\"; \tLDFLAGS=\"${LDFLAGS:-} -Wl,--strip-all\"; \tarch=\"$(dpkg --print-architecture)\"; arch=\"${arch##*-}\"; \tcase \"$arch\" in \t\tamd64|arm64) \t\t\tEXTRA_CFLAGS=\"${EXTRA_CFLAGS:-} -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer\"; \t\t\t;; \t\ti386) \t\t\t;; \t\t*) \t\t\tEXTRA_CFLAGS=\"${EXTRA_CFLAGS:-} -fno-omit-frame-pointer\"; \t\t\t;; \tesac; \tmake -j \"$nproc\" \t\t\"EXTRA_CFLAGS=${EXTRA_CFLAGS:-}\" \t\t\"LDFLAGS=${LDFLAGS:-}\" \t; \trm python; \tmake -j \"$nproc\" \t\t\"EXTRA_CFLAGS=${EXTRA_CFLAGS:-}\" \t\t\"LDFLAGS=${LDFLAGS:-} -Wl,-rpath='\\$\\$ORIGIN/../lib'\" \t\tpython \t; \tmake install; \t\tcd /; \trm -rf /usr/src/python; \t\tfind /usr/local -depth \t\t\\( \t\t\t\\( -type d -a \\( -name test -o -name tests -o -name idle_test \\) \\) \t\t\t-o \\( -type f -a \\( -name '*.pyc' -o -name '*.pyo' -o -name 'libpython*.a' \\) \\) \t\t\\) -exec rm -rf '{}' + \t; \t\tldconfig; \t\tapt-mark auto '.*' > /dev/null; \tapt-mark manual $savedAptMark; \tfind /usr/local -type f -executable -not \\( -name '*tkinter*' \\) -exec ldd '{}' ';' \t\t| awk '/=>/ { so = $(NF-1); if (index(so, \"/usr/local/\") == 1) { next }; gsub(\"^/(usr/)?\", \"\", so); printf \"*%s\\n\", so }' \t\t| sort -u \t\t| xargs -rt dpkg-query --search \t\t| awk 'sub(\":$\", \"\", $1) { print $1 }' \t\t| sort -u \t\t| xargs -r apt-mark manual \t; \tapt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false; \tapt-get dist-clean; \t\texport PYTHONDONTWRITEBYTECODE=1; \tpython3 --version; \tpip3 --version",
+      "entries": 1886,
+      "stored_bytes": 11927819,
+      "total_bytes": 35706491,
+      "wasted_bytes": 0
+    },
+    {
+      "layer": 4,
+      "command": "RUN set -eux; \tfor src in idle3 pip3 pydoc3 python3 python3-config; do \t\tdst=\"$(echo \"$src\" | tr -d 3)\"; \t\t[ -s \"/usr/local/bin/$src\" ]; \t\t[ ! -e \"/usr/local/bin/$dst\" ]; \t\tln -svT \"$src\" \"/usr/local/bin/$dst\"; \tdone",
+      "entries": 8,
+      "stored_bytes": 249,
+      "total_bytes": 0,
+      "wasted_bytes": 0
+    },
+    {
+      "layer": 5,
+      "command": "COPY fill.py /fill.py",
+      "entries": 1,
+      "stored_bytes": 426,
+      "total_bytes": 555,
+      "wasted_bytes": 0
+    },
+    {
+      "layer": 6,
+      "command": "RUN python /fill.py /opt/l1 50000 500 1",
+      "entries": 52767,
+      "stored_bytes": 603471100,
+      "total_bytes": 601684930,
+      "wasted_bytes": 0
+    },
+    {
+      "layer": 7,
+      "command": "RUN python /fill.py /opt/l2 50000 500 2",
+      "entries": 52754,
+      "stored_bytes": 603629218,
+      "total_bytes": 601801307,
+      "wasted_bytes": 0
+    },
+    {
+      "layer": 8,
+      "command": "RUN python /fill.py /opt/l3 50000 500 3",
+      "entries": 52754,
+      "stored_bytes": 603659095,
+      "total_bytes": 601831373,
+      "wasted_bytes": 601831373
+    },
+    {
+      "layer": 9,
+      "command": "RUN python /fill.py /opt/l4 50000 500 4",
+      "entries": 52754,
+      "stored_bytes": 603466010,
+      "total_bytes": 601638117,
+      "wasted_bytes": 0
+    },
+    {
+      "layer": 10,
+      "command": "RUN python /fill.py /opt/l5 50000 500 5",
+      "entries": 52754,
+      "stored_bytes": 603845050,
+      "total_bytes": 602015910,
+      "wasted_bytes": 638945
+    },
+    {
+      "layer": 11,
+      "command": "RUN python /fill.py /opt/l6 50000 500 6",
+      "entries": 52754,
+      "stored_bytes": 603301479,
+      "total_bytes": 601474071,
+      "wasted_bytes": 0
+    },
+    {
+      "layer": 12,
+      "command": "RUN python /fill.py /opt/l7 50000 500 7",
+      "entries": 52754,
+      "stored_bytes": 603492341,
+      "total_bytes": 601664355,
+      "wasted_bytes": 0
+    },
+    {
+      "layer": 13,
+      "command": "RUN python /fill.py /opt/l8 50000 500 8",
+      "entries": 52754,
+      "stored_bytes": 603542471,
+      "total_bytes": 601713456,
+      "wasted_bytes": 0
+    },
+    {
+      "layer": 14,
+      "command": "RUN rm -r /opt/l3 && chmod -R 700 /opt/l5/pkg0001",
+      "entries": 425,
+      "stored_bytes": 652340,
+      "total_bytes": 638945,
+      "wasted_bytes": 0
+    }
+  ],
+  "wasted_files": 50428,
+  "largest_wasted": []
+}
