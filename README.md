@@ -110,6 +110,7 @@ everything.
 
 - An image in an engine has to be exported with `docker save` first. For large images this takes longer than everything
   drillcore does. Reading an archive avoids it.
+- Tried with Docker 29.4, Podman 6.2 and nerdctl 2.4. With nerdctl use the name of an image, its ID does not work.
 - Symbolic links are skipped when you extract, because an image could use them to write outside the destination.
 - `extract` does not restore owners, setuid bits or the modes of directories. On Windows, files with names that Windows
   does not allow are reported and left out.

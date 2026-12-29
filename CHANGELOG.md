@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-29
+
 First release.
 
 - Terminal interface with a list of layers and a file tree with folder sizes. Views for the image up to a layer,
@@ -13,3 +15,6 @@ First release.
 - `ls`, `cat` and `extract` work on any layer, including deleted files
 - Reads images from Docker, Podman and nerdctl, archives from `docker save`, OCI archives and OCI layout directories,
   with uncompressed, gzip or zstd layers
+
+Known problem: a hard link to a file that the same layer deletes counts as visible
+([#16](https://github.com/maximilianfeix/drillcore/issues/16)).

@@ -1,6 +1,6 @@
 [package]
 name = "drillcore"
-version = "0.1.0-dev"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Explore container images layer by layer, including the files a later layer deleted"
