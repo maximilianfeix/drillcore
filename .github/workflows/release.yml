@@ -21,7 +21,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     defaults: { run: { shell: bash } }
-    env: { TARGET: "${{ matrix.target }}" }
+    env:
+      TARGET: "${{ matrix.target }}"
+      # Without this, the program would need the Visual C++ runtime.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -39,6 +43,7 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then
             cp "../target/$TARGET/release/drillcore.exe" "$name/"
             "$name/drillcore.exe" --version | tr -d '\r' | grep -Fx "drillcore $version"
+            if grep -qia vcruntime "$name/drillcore.exe"; then echo "needs the Visual C++ runtime"; exit 1; fi
             7z a "$name.zip" "$name"
           else
             cp "../target/$TARGET/release/drillcore" "$name/"
@@ -53,7 +58,7 @@ jobs:
             dist/*.zip
           if-no-files-found: error
   publish:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
