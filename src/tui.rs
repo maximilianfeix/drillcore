@@ -171,7 +171,11 @@ pub fn run(image: &Image, model: &Model) -> ! {
                             while next.is_none() && event::poll(Duration::ZERO)? {
                                 next = Some(event::read()?).filter(|event| !is_release(event));
                             }
-                            if let Some(Event::Key(KeyEvent { code: KeyCode::Char(_), .. })) = next {
+                            if let Some(Event::Key(KeyEvent {
+                                code: KeyCode::Char(_) | KeyCode::Enter,
+                                ..
+                            })) = next
+                            {
                                 continue;
                             }
                         }
@@ -743,6 +747,10 @@ impl<'m> App<'m> {
             Mode::Filter => {
                 Line::raw(format!("Filter: {}█  Enter keep  Esc clear", printable(self.browser.filter())))
             }
+            Mode::Extract(dest) if area.width < 80 => {
+                let room = usize::from(area.width).saturating_sub(5);
+                Line::raw(format!("To: {}█", tail(&printable(dest), room)))
+            }
             Mode::Extract(dest) => {
                 let path = self.browser.selected().map(|n| self.browser.model.path(n)).unwrap_or_default();
                 // The end of what is typed has to stay visible.
@@ -947,6 +955,15 @@ mod tests {
                 (t.width, t.height) = (width, height);
                 t.screen();
             }
+        });
+    }
+
+    #[test]
+    fn a_narrow_prompt_shows_what_is_typed() {
+        with_app(|t| {
+            t.width = 40;
+            t.type_text("x/tmp/abc");
+            t.shows(&["To: ./tmp/abc█"]);
         });
     }
 
