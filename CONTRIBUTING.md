@@ -6,7 +6,8 @@ issue first, so that nobody writes code that does not fit.
 ## Setup
 
 Install Rust with [rustup](https://rustup.rs). The right version is chosen by `rust-toolchain.toml`. No C compiler or
-other library is needed, except for the linker that your Rust toolchain uses.
+other library is needed, except for the linker that your Rust toolchain uses. Builds for musl need a C compiler for musl,
+for example from the package `musl-tools`.
 
 ```sh
 cargo run -- report image.tar

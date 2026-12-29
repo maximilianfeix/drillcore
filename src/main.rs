@@ -25,6 +25,11 @@ use drillcore::{
     model::Model,
 };
 
+/// The allocator of musl is slow when several threads use it.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Explore container images layer by layer, including the files a later layer deleted
 #[derive(Parser)]
 #[command(version, about, args_conflicts_with_subcommands = true, arg_required_else_help = true)]

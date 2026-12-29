@@ -1,6 +1,6 @@
-drillcore (20 threads): 192484 kB
-drillcore (4 threads): 191428 kB
-drillcore (1 thread): 191208 kB
-dive: 397032 kB
-layerx --no-cache: 1316052 kB
-layerx (cached): 1398088 kB
+drillcore (20 threads): 238516 kB
+drillcore (4 threads): 229744 kB
+drillcore (1 thread): 221280 kB
+dive: 396852 kB
+layerx --no-cache: 1488936 kB
+layerx (cached): 1479480 kB

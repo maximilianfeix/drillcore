@@ -3,6 +3,7 @@ FROM rust:1.101-slim-trixie AS build
 WORKDIR /src
 COPY . .
 # The same kind of file as in the releases.
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools
 RUN rustup target add x86_64-unknown-linux-musl && cargo build --release --locked --target x86_64-unknown-linux-musl
 
 FROM debian:trixie-slim
