@@ -8,7 +8,7 @@ use std::{
     io::{self, BufReader, Read},
 };
 
-use crate::archive::Kind;
+use crate::{archive::Kind, decode::read_up_to};
 
 const BLOCK: usize = 512;
 /// The same limit as in Go. It only concerns names and attributes, not file contents.
@@ -85,25 +85,40 @@ impl<R: Skip> Tarball<R> {
     pub fn next_entry(&mut self) -> io::Result<Option<Header>> {
         let (mut name, mut link, mut pax) = (None, None, HashMap::new());
         loop {
-            self.input.skip(self.next - self.position)?;
+            self.input.skip(self.end - self.position)?;
+            // The padding after the last entry can be missing.
+            let padding = &mut [0; BLOCK][..(self.next - self.end) as usize];
+            if read_up_to(&mut self.input, padding)? < padding.len() {
+                self.position = self.end;
+                self.next = self.end;
+                return Ok(None);
+            }
             self.position = self.next;
             let Some(block) = self.header_block()? else { return Ok(None) };
             let flag = block[156];
             let mut stored =
                 number(&block[124..136]).ok_or_else(|| invalid("a header has an invalid size"))?;
             match flag {
-                b'L' => name = Some(until_nul(&self.extension(stored)?).to_vec()),
-                b'K' => link = Some(until_nul(&self.extension(stored)?).to_vec()),
+                b'L' => name = Some(until_nul(&self.extension(stored)?).to_vec()).filter(|n| !n.is_empty()),
+                b'K' => link = Some(until_nul(&self.extension(stored)?).to_vec()).filter(|n| !n.is_empty()),
                 b'x' => pax = pax_records(&self.extension(stored)?)?,
-                b'g' => self.content_is(stored)?,
+                b'g' => {
+                    self.content_is(stored)?;
+                    // For Go this is an entry of its own, so what came before it is used up.
+                    (name, link) = (None, None);
+                    pax.clear();
+                }
                 _ => {
                     let text = |key: &str| pax.get(key).filter(|v| !v.is_empty());
                     let decimal = |key: &str| text(key).map(|value| pax_number(value)).transpose();
                     if let Some(size) = decimal("size")? {
                         stored = size;
                     }
-                    let path = name
-                        .or_else(|| text("GNU.sparse.name").or_else(|| text("path")).cloned())
+                    let sparse = flag == b'S' || is_pax_sparse(&pax);
+                    let sparse_name = text("GNU.sparse.name").filter(|_| sparse && flag != b'S').cloned();
+                    let path = sparse_name
+                        .or(name)
+                        .or_else(|| text("path").cloned())
                         .unwrap_or_else(|| short_name(&block));
                     let link = link
                         .or_else(|| text("linkpath").cloned())
@@ -125,13 +140,7 @@ impl<R: Skip> Tarball<R> {
                         stored = 0;
                     }
                     let mut size = stored;
-                    let mut sparse = pax.keys().any(|key| key.starts_with("GNU.sparse."));
-                    if sparse {
-                        size =
-                            decimal("GNU.sparse.realsize")?.or(decimal("GNU.sparse.size")?).unwrap_or(size);
-                    }
                     if flag == b'S' {
-                        sparse = true;
                         size = number(&block[483..495]).unwrap_or(size);
                         let mut more = block[482] != 0;
                         while more {
@@ -140,6 +149,12 @@ impl<R: Skip> Tarball<R> {
                             self.position += BLOCK as u64;
                             more = map[504] != 0;
                         }
+                    } else if sparse {
+                        if kind != Kind::File {
+                            return Err(invalid("an entry without content claims to be sparse"));
+                        }
+                        size =
+                            decimal("GNU.sparse.size")?.or(decimal("GNU.sparse.realsize")?).unwrap_or(size);
                     }
                     self.content_is(stored)?;
                     let field = |range: std::ops::Range<usize>| number(&block[range]).unwrap_or(0);
@@ -189,7 +204,7 @@ impl<R: Skip> Tarball<R> {
 
     fn block(&mut self) -> io::Result<Option<[u8; BLOCK]>> {
         let mut block = [0; BLOCK];
-        match crate::decode::read_up_to(&mut self.input, &mut block)? {
+        match read_up_to(&mut self.input, &mut block)? {
             0 => Ok(None),
             BLOCK => {
                 self.position += BLOCK as u64;
@@ -229,6 +244,19 @@ impl<R: Read> Read for Content<'_, R> {
         }
         self.0.position += read as u64;
         Ok(read)
+    }
+}
+
+/// Go ignores the sparse records of any other version.
+fn is_pax_sparse(pax: &HashMap<String, Vec<u8>>) -> bool {
+    let value = |key: &str| pax.get(key).map_or(&b""[..], |v| v);
+    match (value("GNU.sparse.major"), value("GNU.sparse.minor")) {
+        (b"0", b"0" | b"1") | (b"1", b"0") => true,
+        (b"", b"") => {
+            let map = ["GNU.sparse.map", "GNU.sparse.offset", "GNU.sparse.numbytes"];
+            map.iter().any(|key| !value(key).is_empty())
+        }
+        _ => false,
     }
 }
 
@@ -378,13 +406,37 @@ mod tests {
     }
 
     #[test]
+    fn names_are_the_ones_that_go_uses() {
+        let file = member(b'0', "real", b"1");
+        for hidden in [
+            member(b'L', "x", b"\0"),
+            [member(b'L', "x", b"other"), member(b'g', "g", b"")].concat(),
+            [pax(&[("path", b"other")]), member(b'g', "g", b"")].concat(),
+            pax(&[("GNU.sparse.name", b"other"), ("GNU.sparse.realsize", b"999")]),
+            pax(&[("GNU.sparse.major", b"9"), ("GNU.sparse.name", b"other")]),
+        ] {
+            assert_eq!(list(&[hidden, file.clone()].concat()).unwrap(), [("real".into(), Kind::File, 1)]);
+        }
+        let sparse = pax(&[
+            ("GNU.sparse.major", b"1"),
+            ("GNU.sparse.minor", b"0"),
+            ("GNU.sparse.name", b"other"),
+            ("GNU.sparse.realsize", b"999"),
+        ]);
+        assert_eq!(list(&[sparse.clone(), file].concat()).unwrap(), [("other".into(), Kind::File, 999)]);
+        // The older format for sparse files does not use these attributes.
+        assert_eq!(names(&[sparse, member(b'S', "real", b"")].concat()), ["real"]);
+    }
+
+    #[test]
     fn the_end_can_be_missing_but_not_ambiguous() {
         let file = member(b'0', "a", b"1");
         for end in [vec![], vec![0; 512], vec![0; 1024], [&[0; 1024][..], b"rest"].concat()] {
             assert_eq!(names(&[file.clone(), end].concat()), ["a"]);
         }
         assert!(list(&[file.clone(), vec![0; 512], file.clone()].concat()).is_err());
-        assert!(list(&file[..700]).is_err());
+        assert_eq!(names(&file[..513]), ["a"]);
+        assert!(list(&file[..512]).is_err());
         assert!(list(&[7; 512]).is_err());
     }
 
