@@ -22,7 +22,7 @@ The files are not signed by Apple or Microsoft. If macOS refuses to start drillc
 With [Rust](https://rustup.rs) 1.90 or newer you can build it yourself:
 
 ```sh
-cargo install --locked --git https://github.com/maximilianfeix/drillcore --tag v0.1.0 drillcore
+cargo install --locked --git https://github.com/maximilianfeix/drillcore --tag v0.1.1 drillcore
 ```
 
 | System | x86-64 | ARM64 |
@@ -74,7 +74,7 @@ limits cannot be copied over.
 [dive](https://github.com/wagoodman/dive) made this kind of tool popular, and [LayerX](https://github.com/deveshctl/layerx)
 is a newer one with many features. This table compares released versions, as of December 2026.
 
-| | drillcore 0.1.0 | dive 0.13.1 | LayerX 1.7.0 |
+| | drillcore 0.1.1 | dive 0.13.1 | LayerX 1.7.0 |
 | --- | --- | --- | --- |
 | Changes per layer, waste, limits for CI, JSON | yes | yes | yes |
 | Read a file | yes | no | yes |
@@ -116,6 +116,8 @@ archives already in memory. Reading them from a disk was not measured. [`bench/`
   does not allow are reported and left out.
 - The content of sparse files cannot be read, only their size.
 - Images are not pulled from a registry. Use `docker pull` or `skopeo copy` first.
+- If a layer deletes a directory and adds it again, Docker shows the old content of the directory, but drillcore lists it
+  as buried ([#29](https://github.com/maximilianfeix/drillcore/issues/29)).
 - drillcore finds files, it does not judge them. For known kinds of secrets use a scanner as well.
 
 ## Project
@@ -123,6 +125,10 @@ archives already in memory. Reading them from a disk was not measured. [`bench/`
 Planned next: [comparing two images](https://github.com/maximilianfeix/drillcore/issues/10). Other ideas and problems are
 welcome as [issues](https://github.com/maximilianfeix/drillcore/issues). [CONTRIBUTING.md](CONTRIBUTING.md) explains the
 code, [SECURITY.md](SECURITY.md) what it defends against, and [CHANGELOG.md](CHANGELOG.md) what changed.
+
+AI agents wrote most of the code, tests and documentation, directed by the maintainer. Other AI agents reviewed the
+changes to the program. No person has reviewed all of it, so judge it by its tests and [benchmarks](bench) and report what
+is wrong.
 
 Licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), as you prefer. The lettering of the logo is based on
 [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono).
