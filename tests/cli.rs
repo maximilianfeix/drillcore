@@ -193,12 +193,15 @@ fn unknown_targets_are_explained() {
         let empty = tempdir().unwrap();
         Command::cargo_bin("drillcore").unwrap().env("PATH", empty.path()).arg("report").args(args).assert()
     };
-    command(&["nginx"]).code(2).stderr(contains("docker or podman or nerdctl is not installed"));
+    // Windows also searches its own directory, and docker can be there.
+    if !cfg!(windows) {
+        command(&["nginx"]).code(2).stderr(contains("docker or podman or nerdctl is not installed"));
+    }
     command(&["nginx", "--engine", "podman"]).code(2).stderr(contains("podman is not installed"));
     command(&["missing.tar"]).code(2).stderr(contains("cannot open missing.tar"));
     command(&["--", "-o"]).code(2).stderr(contains("not an image name"));
     // An engine means an image, even if there is a file of that name.
-    command(&["src", "--engine", "docker"]).code(2).stderr(contains("docker is not installed"));
+    command(&["src", "--engine", "nerdctl"]).code(2).stderr(contains("nerdctl is not installed"));
     command(&["src"]).code(2).stderr(contains("src is a local file"));
 }
 
