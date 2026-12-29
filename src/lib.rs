@@ -3,3 +3,4 @@
 
 pub mod archive;
 mod decode;
+mod tarball;

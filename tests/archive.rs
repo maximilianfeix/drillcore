@@ -1,6 +1,6 @@
 mod common;
 
-use std::{fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path};
 
 use common::*;
 use drillcore::archive::{Image, Kind, Selection, open};
@@ -32,8 +32,14 @@ fn check(source: &Path) {
     let link = &image.layers[0].entries[2];
     assert_eq!((link.kind, link.link.as_deref()), (Kind::Symlink, Some("motd")));
     let mut text = String::new();
-    image.read_entry(0, 1, |r| r.read_to_string(&mut text)).unwrap();
+    let wanted = BTreeSet::from([1]);
+    let read = |_, content: &mut dyn std::io::Read| {
+        content.read_to_string(&mut text)?;
+        Ok(())
+    };
+    image.read_entries(0, &wanted, read).unwrap();
     assert_eq!(text, "hello");
+    assert!(image.read_entries(9, &wanted, |_, _| Ok(())).is_err());
 }
 
 #[test]
@@ -61,6 +67,72 @@ fn selects_the_platform() {
     assert_eq!(open(file.path(), &platform("linux/s390x")).unwrap().platform, "linux/s390x");
     let error = open(file.path(), &platform("linux/arm")).unwrap_err().to_string();
     assert!(error.contains("app:1 (linux/arm64)"), "{error}");
+}
+
+fn named(name: &str) -> Selection {
+    Selection { platform: None, name: Some(name.into()) }
+}
+
+#[test]
+fn an_image_with_two_tags_is_one_image() {
+    let mut files = oci_files(&["amd64"], &sample());
+    let index = String::from_utf8(files.pop().unwrap().1).unwrap();
+    let entry = index.strip_prefix(r#"{"manifests":["#).unwrap().strip_suffix("]}").unwrap();
+    let second = entry.replace("library/app:1", "me/app:2");
+    files.push(("index.json".into(), format!(r#"{{"manifests":[{entry},{second}]}}"#).into_bytes()));
+    let file = write(&tar(&files.iter().map(|(n, d)| File(n, d)).collect::<Vec<_>>()));
+    assert_eq!(open(file.path(), &Selection::default()).unwrap().name.as_deref(), Some("app:1"));
+    for name in ["me/app:2", "docker.io/me/app:2"] {
+        assert_eq!(open(file.path(), &named(name)).unwrap().name.as_deref(), Some("me/app:2"));
+    }
+    assert!(open(file.path(), &named("app:3")).is_err());
+}
+
+#[test]
+fn a_second_tag_in_the_older_layout_can_be_selected() {
+    let manifest = br#"[{"Config":"c","RepoTags":["a:1","b:1"],"Layers":[]}]"#;
+    let file = write(&tar(&[File("c", b"{}"), File("manifest.json", manifest)]));
+    assert_eq!(open(file.path(), &named("b:1")).unwrap().name.as_deref(), Some("b:1"));
+}
+
+#[test]
+fn damage_at_the_end_of_a_layer_is_noticed() {
+    let plain = tar(&[File("a", &[7; 5000])]);
+    for mut layer in [gzip(&plain), zstd(&plain)] {
+        let at = layer.len() - if layer[0] == 0x1f { 8 } else { 4 };
+        layer[at] ^= 1;
+        assert!(read(&docker_archive(&[layer])).is_err());
+    }
+}
+
+#[test]
+fn small_archives_cannot_cause_endless_work() {
+    // Every index lists the next one many times.
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for level in 0..3 {
+        let next = format!(r#"{{"digest":"sha256:{}"}}"#, level + 1);
+        let index = format!(r#"{{"manifests":[{}]}}"#, vec![next; 200].join(","));
+        files.push((
+            if level == 0 { "index.json".into() } else { format!("blobs/sha256/{level}") },
+            index.into(),
+        ));
+    }
+    files.push(("blobs/sha256/3".into(), br#"{"manifests":[]}"#.to_vec()));
+    let bomb = tar(&files.iter().map(|(n, d)| File(n, d)).collect::<Vec<_>>());
+    assert!(format!("{:#}", read(&bomb).unwrap_err()).contains("more than 1000"));
+
+    let bomb = zstd(&tar(&[File("zeros", &vec![0; 50 << 20])]));
+    assert!(format!("{:#}", read(&bomb).unwrap_err()).contains("200 times"));
+}
+
+#[cfg(unix)]
+#[test]
+fn layouts_cannot_point_to_other_files() {
+    let (dir, outside) = (tempfile::tempdir().unwrap(), write(&tar(&[File("secret", b"")])));
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("layer")).unwrap();
+    fs::write(dir.path().join("c"), "{}").unwrap();
+    fs::write(dir.path().join("manifest.json"), r#"[{"Config":"c","Layers":["layer"]}]"#).unwrap();
+    assert!(open(dir.path(), &Selection::default()).is_err());
 }
 
 #[test]

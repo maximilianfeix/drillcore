@@ -74,8 +74,10 @@ pub fn oci_files(arches: &[&str], layers: &[Vec<u8>]) -> Vec<(String, Vec<u8>)> 
         format!("sha256:{digest}")
     }
     let mut files = Vec::new();
-    let blobs: Vec<_> =
-        layers.iter().map(|l| format!(r#"{{"digest":"{}"}}"#, add(&mut files, l.clone()))).collect();
+    let blobs: Vec<_> = layers
+        .iter()
+        .map(|l| format!(r#"{{"digest":"{}","size":{}}}"#, add(&mut files, l.clone()), l.len()))
+        .collect();
     let mut manifests = Vec::new();
     for arch in arches {
         let config = add(&mut files, config(arch, layers.len()).into_bytes());
