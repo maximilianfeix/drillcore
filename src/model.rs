@@ -10,9 +10,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::archive::{Entry, Kind, normalize};
+use crate::archive::{Entry, Kind};
 
 pub const ROOT: usize = 0;
+/// Real archives link to the first copy. The limit keeps a hostile chain of links from taking forever.
+const MAX_LINKS: usize = 40;
 
 pub struct Model<'a> {
     layers: Vec<&'a [Entry]>,
@@ -28,9 +30,11 @@ pub struct Node<'a> {
     pub children: Vec<usize>,
     /// Oldest first. Empty for a directory that no layer lists.
     pub versions: Vec<Version>,
-    /// Whether a descendant may be visible. If so, the same holds for all ancestors,
-    /// and none of them is visible as anything but a directory.
-    live_below: bool,
+    /// The children that may be visible or have visible descendants. While there are any, this node
+    /// is a directory. Hiding visits only these, so its cost is paid for by the entries added before.
+    live: Vec<usize>,
+    /// Whether the parent has this node in `live`.
+    listed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -136,16 +140,14 @@ impl<'a> Model<'a> {
         }
         self.nodes[node].versions.push(Version { layer, entry, hidden: None });
         let mut child = node;
-        while child != ROOT {
-            child = self.nodes[child].parent;
-            if self.nodes[child].live_below {
-                break;
-            }
-            self.nodes[child].live_below = true;
+        while child != ROOT && !std::mem::replace(&mut self.nodes[child].listed, true) {
+            let parent = self.nodes[child].parent;
             let is_dir = |v: &Version| self.layers[v.layer][v.entry].kind == Kind::Dir;
-            if !self.nodes[child].versions.last().is_none_or(is_dir) {
-                self.hide(child, layer, Why::Replaced);
+            if !self.nodes[parent].versions.last().is_none_or(is_dir) {
+                self.hide(parent, layer, Why::Replaced);
             }
+            self.nodes[parent].live.push(child);
+            child = parent;
         }
     }
 
@@ -158,12 +160,8 @@ impl<'a> Model<'a> {
     fn hide_below(&mut self, node: usize, layer: usize, why: Why) {
         let mut pending = vec![node];
         while let Some(node) = pending.pop() {
-            // Without this check, repeated whiteouts of a large tree would take quadratic time.
-            if !std::mem::take(&mut self.nodes[node].live_below) {
-                continue;
-            }
-            for i in 0..self.nodes[node].children.len() {
-                let child = self.nodes[node].children[i];
+            for child in std::mem::take(&mut self.nodes[node].live) {
+                self.nodes[child].listed = false;
                 self.hide(child, layer, why);
                 pending.push(child);
             }
@@ -224,12 +222,20 @@ impl<'a> Model<'a> {
         self.layers.iter().flat_map(|l| l.iter()).fold(0, |sum, e| sum.saturating_add(e.size))
     }
 
-    /// Size of the buried files. A file whose content is still visible through a hard link does not count.
+    /// The buried files whose content is not visible through a hard link either.
+    pub fn wasted(&self) -> Vec<(usize, &Version)> {
+        let linked: HashSet<_> = self
+            .nodes
+            .iter()
+            .filter_map(|n| n.versions.last())
+            .filter(|v| v.hidden.is_none())
+            .filter_map(|v| self.content(v))
+            .collect();
+        self.buried().filter(|(_, v)| !linked.contains(&(v.layer, v.entry))).collect()
+    }
+
     pub fn wasted_bytes(&self) -> u64 {
-        let linked = self.contents_of_visible_links();
-        self.buried()
-            .filter(|(_, v)| !linked.contains(&(v.layer, v.entry)))
-            .fold(0, |sum, (_, v)| sum.saturating_add(self.entry(v).size))
+        self.wasted().iter().fold(0, |sum, (_, v)| sum.saturating_add(self.entry(v).size))
     }
 
     /// Share of the shipped bytes that a container can see, from 0 to 1.
@@ -240,36 +246,28 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// The entries that hold the content of visible hard links, as layer and entry index.
-    fn contents_of_visible_links(&self) -> HashSet<(usize, usize)> {
-        let mut contents = HashSet::new();
-        for (layer, entries) in self.layers.iter().enumerate() {
-            if !entries.iter().any(|e| e.kind == Kind::Hardlink) {
-                continue;
-            }
-            let visible: HashSet<usize> = self
-                .nodes
-                .iter()
-                .filter_map(|n| n.versions.last())
-                .filter(|v| v.layer == layer && v.hidden.is_none())
-                .map(|v| v.entry)
-                .collect();
-            // A link refers to an earlier entry, which may itself be a link.
-            let mut content_at: HashMap<&str, usize> = HashMap::new();
-            for (index, entry) in entries.iter().enumerate() {
-                let content = match (entry.kind, &entry.link) {
-                    (Kind::Hardlink, Some(target)) => content_at.get(&*normalize(target)).copied(),
-                    _ => Some(index),
-                };
-                if let Some(content) = content {
-                    content_at.insert(&entry.path, content);
-                    if entry.kind == Kind::Hardlink && visible.contains(&index) {
-                        contents.insert((layer, content));
-                    }
+    pub fn find(&self, path: &str) -> Option<usize> {
+        path.split('/').filter(|name| !name.is_empty() && *name != ".").try_fold(ROOT, |node, name| {
+            let children = &self.nodes[node].children;
+            children.binary_search_by_key(&name, |&c| self.nodes[c].name).ok().map(|i| children[i])
+        })
+    }
+
+    /// Layer and entry that hold the content of a file. For a hard link that is an earlier entry.
+    pub fn content(&self, version: &Version) -> Option<(usize, usize)> {
+        let mut at = (version.layer, version.entry);
+        for _ in 0..MAX_LINKS {
+            let entry = &self.layers[at.0][at.1];
+            match (entry.kind, &entry.link) {
+                (Kind::File, _) => return Some(at),
+                (Kind::Hardlink, Some(target)) => {
+                    let versions = &self.nodes[self.find(target)?].versions;
+                    at = versions.iter().rev().map(|v| (v.layer, v.entry)).find(|v| *v < at)?;
                 }
+                _ => return None,
             }
         }
-        contents
+        None
     }
 }
 
@@ -400,6 +398,25 @@ mod tests {
         let delete = |names: &[&str]| names.iter().map(|n| file(&format!(".wh.{n}"), 0)).collect();
         assert_eq!(model(&[base.clone(), delete(&["x", "y"])]).wasted_bytes(), 0);
         assert_eq!(model(&[base, delete(&["x", "y", "z"])]).wasted_bytes(), 9);
+    }
+
+    #[test]
+    fn hard_links_lead_to_the_content_they_were_made_from() {
+        let layers = [vec![file("x", 1)], vec![file("x", 2), hardlink("d/y", "x"), file("x", 3)]];
+        let good = model(&layers);
+        let content = |path| good.content(good.nodes[good.find(path).unwrap()].versions.last().unwrap());
+        assert_eq!((content("/d/y"), content("x")), (Some((1, 0)), Some((1, 2))));
+        assert_eq!((good.find("d/z"), good.find("/")), (None, Some(ROOT)));
+        let layers = [vec![hardlink("a", "a"), hardlink("b", "missing")]];
+        let broken = model(&layers);
+        assert!(broken.nodes.iter().flat_map(|n| &n.versions).all(|v| broken.content(v).is_none()));
+    }
+
+    /// Takes minutes if hiding visits children that are hidden already.
+    #[test]
+    fn hiding_the_same_directory_again_is_cheap() {
+        let layer: Vec<_> = (0..200_000).flat_map(|n| [file(&format!("a/{n}"), 1), file("a", 1)]).collect();
+        assert_eq!(model(&[layer]).wasted_bytes(), 399_999);
     }
 
     #[test]
