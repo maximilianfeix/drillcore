@@ -11,7 +11,7 @@ Images come from strangers, so every byte of an archive is treated as hostile.
 
 | Attack | Defence |
 | --- | --- |
-| Memory corruption | No `unsafe` code in drillcore. Decompression is written in Rust too |
+| Memory corruption | No `unsafe` code in drillcore. Decompression is written in Rust too. The Linux files use an allocator in C, [mimalloc](https://github.com/microsoft/mimalloc) |
 | Archives that hide files from inspection | Own tar reader that follows Go's `archive/tar`, which container engines use |
 | Damaged or cut layers | An error that names the layer. gzip and zstd checksums are verified |
 | Huge names, file lists or indexes | Fixed limits: 1 MiB per attribute, 4096 bytes per path, 4 GiB for all file lists, 1000 manifests |
