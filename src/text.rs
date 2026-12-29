@@ -55,6 +55,11 @@ pub fn size(bytes: u64) -> String {
     format!("{value:.1} TB")
 }
 
+/// Such as `1 file` or `2 files`.
+pub fn count(number: usize, name: &str) -> String {
+    format!("{number} {name}{}", if number == 1 { "" } else { "s" })
+}
+
 /// Reads sizes such as `500`, `20MB` or `1.5 GiB`.
 pub fn parse_size(text: &str) -> Result<u64> {
     let split = text.find(|c: char| c != '.' && !c.is_ascii_digit()).unwrap_or(text.len());

@@ -16,9 +16,11 @@ pub struct Unfinished {
     pub engine: Option<Child>,
     /// The file that is being extracted
     pub file: Option<PathBuf>,
+    /// Whether the interface has taken over the terminal
+    pub screen: bool,
 }
 
-static UNFINISHED: Mutex<Unfinished> = Mutex::new(Unfinished { engine: None, file: None });
+static UNFINISHED: Mutex<Unfinished> = Mutex::new(Unfinished { engine: None, file: None, screen: false });
 
 pub fn unfinished() -> MutexGuard<'static, Unfinished> {
     UNFINISHED.lock().unwrap_or_else(PoisonError::into_inner)
@@ -61,6 +63,9 @@ pub fn exit(code: i32) -> ! {
     }
     if let Some(file) = &unfinished.file {
         let _ = fs::remove_file(file);
+    }
+    if unfinished.screen {
+        crate::tui::leave();
     }
     std::process::exit(code)
 }

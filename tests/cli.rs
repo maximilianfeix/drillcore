@@ -34,7 +34,7 @@ fn report_names_the_wasted_files() {
     run(&image, "report", &[])
         .success()
         .stdout(contains("app:1 (linux/amd64): 14 B in 2 layers"))
-        .stdout(contains("6 B wasted in 1 files, efficiency 57.1 %"))
+        .stdout(contains("6 B wasted in 1 file, efficiency 57.1 %"))
         .stdout(contains("/app/key  (layer 1, deleted by layer 2)"));
     let json: serde_json::Value = serde_json::from_str(&stdout(run(&image, "report", &["--json"]))).unwrap();
     // The old config does not count, because `copy` still shows it.
@@ -135,7 +135,9 @@ fn extract_writes_a_directory() {
     let (image, dest) = (image(), tempdir().unwrap());
     let read = |name: &str| fs::read_to_string(dest.path().join("app").join(name)).ok();
     let args = ["/app", "-o", dest.path().to_str().unwrap()];
-    run(&image, "extract", &args).success().stderr(contains("2 files written").and(contains("1 links")));
+    run(&image, "extract", &args)
+        .success()
+        .stderr(contains("2 files written").and(contains("1 without content")));
     assert_eq!([read("config"), read("copy")], [Some("newer".into()), Some("old".into())]);
     assert_eq!((read("key"), dest.path().join("app/link").symlink_metadata().is_ok()), (None, false));
 
@@ -228,7 +230,7 @@ fn problems_of_the_engine_are_reported() {
         Command::from_std(command).assert()
     };
     let save = "test \"$*\" = app:latest && cat image";
-    run(save, &archive).success().stdout(contains("1 B in 1 layers"));
+    run(save, &archive).success().stdout(contains("1 B in 1 layer"));
     run(save, &archive[..700]).code(2).stderr(contains("cannot use the export of app"));
     run("cat image; printf 'f\\374r' >&2; exit 3", &archive)
         .code(2)
@@ -254,6 +256,36 @@ fn a_signal_also_stops_the_engine() {
     assert!(kill(&child.id().to_string()));
     assert_eq!(child.wait().unwrap().code(), Some(130));
     assert!(!kill(&format!("-0 {}", engine.trim())));
+}
+
+/// Runs the interface in a real terminal, made by the `script` command of Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_terminal_is_restored() {
+    use std::{io::Write, process, thread::sleep, time::Duration};
+    let image = image();
+    let program = assert_cmd::cargo::cargo_bin!("drillcore");
+    for (wrapper, input, code) in [("", "q", 0), ("timeout --foreground --preserve-status 1", "", 130)] {
+        let run = format!("stty rows 24 cols 80; {wrapper} {} {}", program.display(), image.path().display());
+        let mut child = process::Command::new("script")
+            .args(["-qec", &run, "/dev/null"])
+            .env("SHELL", "/bin/sh")
+            .stdin(process::Stdio::piped())
+            .stdout(process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        sleep(Duration::from_millis(500));
+        stdin.write_all(input.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+        let output = child.wait_with_output().unwrap();
+        drop(stdin);
+        let screen = String::from_utf8_lossy(&output.stdout);
+        let (enter, leave) = (screen.find("\x1b[?1049h"), screen.rfind("\x1b[?1049l"));
+        assert!(enter.is_some() && enter < leave, "{screen}");
+        assert!(screen.contains("app:1") && screen.contains("\x1b[?25h"), "{screen}");
+        assert_eq!(output.status.code(), Some(code), "{screen}");
+    }
 }
 
 /// Run with `cargo test -- --ignored`.

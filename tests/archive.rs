@@ -1,6 +1,6 @@
 mod common;
 
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path, sync::atomic::AtomicBool};
 
 use common::*;
 use drillcore::archive::{Image, Kind, Selection, open};
@@ -37,9 +37,11 @@ fn check(source: &Path) {
         content.read_to_string(&mut text)?;
         Ok(())
     };
-    image.read_entries(0, &wanted, read).unwrap();
+    image.read_entries(0, &wanted, &AtomicBool::new(false), read).unwrap();
     assert_eq!(text, "hello");
-    assert!(image.read_entries(9, &wanted, |_, _| Ok(())).is_err());
+    assert!(image.read_entries(9, &wanted, &AtomicBool::new(false), |_, _| Ok(())).is_err());
+    let cancelled = image.read_entries(0, &wanted, &AtomicBool::new(true), |_, _| Ok(()));
+    assert!(format!("{:#}", cancelled.unwrap_err()).contains("cancelled"));
 }
 
 #[test]

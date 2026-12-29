@@ -1,13 +1,19 @@
 //! Command line of drillcore.
 
+mod browser;
 mod cleanup;
 mod commands;
 mod engine;
 mod extract;
 mod text;
+mod tui;
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
 
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -21,10 +27,13 @@ use drillcore::{
 
 /// Explore container images layer by layer, including the files a later layer deleted
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version, about, args_conflicts_with_subcommands = true, arg_required_else_help = true)]
+#[command(override_usage = "drillcore [OPTIONS] <TARGET>\n       drillcore <COMMAND> ...")]
 struct Cli {
+    #[command(flatten)]
+    source: Option<Source>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Args)]
@@ -139,11 +148,16 @@ fn open(source: Source) -> Result<Image> {
     let named_like_file = engine::looks_like_file(target);
     if source.engine.is_none() && (named_like_file || path.exists()) {
         let hint = || format!("{target} is a local file, use --engine for an image of that name");
+        engine::show_progress("Reading the image");
         let image = archive::open(path, &selection);
+        engine::show_progress("");
         return if named_like_file { image } else { image.with_context(hint) };
     }
     let export = engine::save(target, source.engine)?;
-    archive::open_file(export, &selection).with_context(|| format!("cannot use the export of {target}"))
+    engine::show_progress("Reading the image");
+    let image = archive::open_file(export, &selection);
+    engine::show_progress("");
+    image.with_context(|| format!("cannot use the export of {target}"))
 }
 
 fn model(image: &Image) -> Result<Model<'_>> {
@@ -158,7 +172,14 @@ fn layer_index(image: &Image, number: Option<usize>) -> Result<Option<usize>> {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
-    match cli.command {
+    let Some(command) = cli.command else {
+        let source = cli.source.context("no image given")?;
+        let terminal = io::stdout().is_terminal() && io::stdin().is_terminal();
+        ensure!(terminal, "the interface needs a terminal, use `drillcore report` in scripts");
+        let image = open(source)?;
+        tui::run(&image, &model(&image)?)
+    };
+    match command {
         Command::Report { source, json, top, max_wasted, min_efficiency } => {
             let image = open(source)?;
             let model = model(&image)?;
@@ -190,9 +211,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let layer = layer_index(&image, layer)?;
             let outcome = commands::extract(&image, &model(&image)?, &path, &output, layer, force)?;
             outcome.failed.iter().for_each(|error| complain(&format!("{error:#}")));
-            complain(&format!("{} files written to {}", outcome.files, output.display()));
+            complain(&format!("{} written to {}", text::count(outcome.files, "file"), output.display()));
             if outcome.skipped > 0 {
-                complain(&format!("{} links or special files skipped", outcome.skipped));
+                complain(&format!("{} without content skipped, such as links", outcome.skipped));
             }
             let hint = if outcome.existing > 0 { ", use --force to replace existing files" } else { "" };
             ensure!(outcome.failed.is_empty(), "the extraction is incomplete{hint}");

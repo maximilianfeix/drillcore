@@ -8,7 +8,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -90,17 +90,20 @@ pub struct Entry {
 
 impl Image {
     /// Reads the layer once and calls `read` with the index and the content of each wanted entry.
-    /// Reading the content of a sparse file fails.
+    /// Reading the content of a sparse file fails, and everything fails once `cancel` is set.
     pub fn read_entries(
         &self,
         layer: usize,
         wanted: &BTreeSet<usize>,
+        cancel: &AtomicBool,
         mut read: impl FnMut(usize, &mut dyn Read) -> Result<()>,
     ) -> Result<()> {
         let Some(&last) = wanted.last() else { return Ok(()) };
         (|| {
             let blob = &self.layers.get(layer).context("there is no such layer")?.blob;
-            let mut tarball = Tarball::new(self.source.layer(blob)?);
+            let mut tarball =
+                Tarball::new(Box::new(Cancellable { source: self.source.layer(blob)?, cancel })
+                    as Box<dyn Read + Send>);
             for index in 0..=last {
                 let header = tarball.next_entry()?.context("an entry is missing")?;
                 if wanted.contains(&index) {
@@ -314,6 +317,20 @@ impl Seek for Part {
         self.left = self.left.saturating_add(self.offset).saturating_sub(offset);
         self.offset = offset;
         Ok(offset)
+    }
+}
+
+struct Cancellable<'a> {
+    source: Box<dyn Read + Send + 'a>,
+    cancel: &'a AtomicBool,
+}
+
+impl Read for Cancellable<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("cancelled"));
+        }
+        self.source.read(buffer)
     }
 }
 

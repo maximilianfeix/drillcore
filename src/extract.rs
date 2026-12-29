@@ -8,6 +8,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -30,7 +31,7 @@ pub struct Outcome {
     pub failed: Vec<anyhow::Error>,
 }
 
-/// Writes `selected` below `dest`. Paths start with the last component of `base`.
+/// Writes `selected` below `dest` until `cancel` is set. Paths start with the last component of `base`.
 pub fn extract(
     image: &Image,
     model: &Model,
@@ -38,6 +39,7 @@ pub fn extract(
     base: usize,
     dest: &Path,
     replace: bool,
+    cancel: &AtomicBool,
 ) -> Result<Outcome> {
     fs::create_dir_all(dest).with_context(|| format!("cannot create {}", dest.display()))?;
     let above = model.path(model.nodes[base].parent);
@@ -60,10 +62,13 @@ pub fn extract(
         }
     }
     for layer in 0..image.layers.len() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let entries: BTreeSet<usize> =
             wanted.range((layer, 0)..=(layer, usize::MAX)).map(|((_, entry), _)| *entry).collect();
         let mut missing: usize = entries.iter().map(|&entry| wanted[&(layer, entry)].len()).sum();
-        let read = image.read_entries(layer, &entries, |entry, content| {
+        let read = image.read_entries(layer, &entries, cancel, |entry, content| {
             let paths = &wanted[&(layer, entry)];
             missing -= paths.len();
             target.files(paths, &above, content, &mut outcome);
@@ -157,7 +162,7 @@ impl<'a> Target<'a> {
         ensure!(!found.is_dir(), "{} is a directory", file.display());
         if !self.replace {
             self.existing += 1;
-            bail!("{} exists", file.display());
+            bail!("exists already");
         }
         let known = identity(&file).is_ok_and(|id| self.written.contains(&id));
         ensure!(!known, "this system uses the same name for two files of the image");

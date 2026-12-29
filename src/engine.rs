@@ -94,11 +94,11 @@ fn save_with(engine: &str, image: &str) -> Result<Option<SharedFile>> {
         if let Some(status) = status {
             break status;
         }
-        show(&format!("Exporting from {engine}: {}", size(archive.file().metadata()?.len())));
+        show_progress(&format!("Exporting from {engine}: {}", size(archive.file().metadata()?.len())));
         thread::sleep(Duration::from_millis(50));
     };
     unfinished().engine = None;
-    show("");
+    show_progress("");
     if !status.success() {
         let mut text = Vec::new();
         messages.rewind()?;
@@ -111,7 +111,7 @@ fn save_with(engine: &str, image: &str) -> Result<Option<SharedFile>> {
 }
 
 /// Replaces the progress line on a terminal.
-fn show(text: &str) {
+pub fn show_progress(text: &str) {
     if io::stderr().is_terminal() {
         let _ = write!(io::stderr(), "\r\x1b[K{text}");
     }
