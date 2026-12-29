@@ -1,0 +1,126 @@
+mod common;
+
+use std::{fs, path::Path};
+
+use assert_cmd::{Command, assert::Assert};
+use common::*;
+use predicates::{prelude::*, str::contains};
+use tempfile::{NamedTempFile, tempdir};
+
+/// Layer 1 adds, layer 2 replaces the config and deletes the key.
+fn image() -> NamedTempFile {
+    let base = tar(&[
+        Dir("app/"),
+        File("app/config", b"old"),
+        File("app/key", b"secret"),
+        Hardlink("app/copy", "app/config"),
+        Symlink("app/link", "/etc/passwd"),
+    ]);
+    let top = tar(&[File("app/config", b"newer"), File("app/.wh.key", b"")]);
+    write(&docker_archive(&[gzip(&base), top]))
+}
+
+fn run(image: &NamedTempFile, command: &str, args: &[&str]) -> Assert {
+    Command::cargo_bin("drillcore").unwrap().arg(command).arg(image.path()).args(args).assert()
+}
+
+fn stdout(assert: Assert) -> String {
+    String::from_utf8(assert.success().get_output().stdout.clone()).unwrap()
+}
+
+#[test]
+fn report_names_the_wasted_files() {
+    let image = image();
+    run(&image, "report", &[])
+        .success()
+        .stdout(contains("app:1 (linux/amd64): 14 B in 2 layers"))
+        .stdout(contains("6 B wasted in 1 files, efficiency 57.1 %"))
+        .stdout(contains("/app/key  (layer 1, deleted by layer 2)"));
+    let json: serde_json::Value = serde_json::from_str(&stdout(run(&image, "report", &["--json"]))).unwrap();
+    // The old config does not count, because `copy` still shows it.
+    assert_eq!((&json["schema"], &json["wasted_bytes"]), (&1.into(), &6.into()));
+    assert_eq!(json["layers"][0]["wasted_bytes"], 6);
+    assert_eq!(json["largest_wasted"][0]["deleted_by"], 2);
+}
+
+#[test]
+fn limits_set_the_exit_code() {
+    let image = image();
+    run(&image, "report", &["--max-wasted", "6", "--min-efficiency", "57"]).success();
+    run(&image, "report", &["--max-wasted", "5"]).code(1).stderr(contains("6 bytes wasted, allowed are 5"));
+    run(&image, "report", &["--min-efficiency", "58%"]).code(1).stderr(contains("required is 58 %"));
+    run(&image, "report", &["--max-wasted", "x"]).code(2);
+}
+
+#[test]
+fn ls_filters_by_state_and_layer() {
+    let image = image();
+    let names = |args: &[&str]| -> Vec<String> {
+        let args = [args, &["--json"]].concat();
+        let files: Vec<serde_json::Value> = serde_json::from_str(&stdout(run(&image, "ls", &args))).unwrap();
+        files.iter().map(|f| format!("{} {}", f["layer"], f["path"].as_str().unwrap())).collect()
+    };
+    assert_eq!(names(&[]), ["1 /app", "2 /app/config", "1 /app/copy", "1 /app/link"]);
+    assert_eq!(names(&["--buried", "--by-size"]), ["1 /app/key", "1 /app/config"]);
+    assert_eq!(names(&["--layer", "2"]), ["2 /app/config"]);
+    assert_eq!(names(&["app/config", "--layer", "1"]), ["1 /app/config"]);
+    run(&image, "ls", &["--buried"]).stdout(contains("/app/config  (layer 1, replaced by layer 2)"));
+    run(&image, "ls", &["--layer", "3"]).code(2).stderr(contains("layers 1 to 2"));
+    run(&image, "ls", &["/nope"]).code(2).stderr(contains("no layer contains /nope"));
+}
+
+#[test]
+fn cat_reads_any_version() {
+    let image = image();
+    run(&image, "cat", &["/app/config"]).success().stdout("newer");
+    run(&image, "cat", &["app/config", "--layer", "1"]).success().stdout("old");
+    run(&image, "cat", &["app/copy"]).success().stdout("old");
+    run(&image, "cat", &["app/key", "--layer", "1"]).success().stdout("secret");
+    run(&image, "cat", &["app/key"])
+        .code(2)
+        .stdout("")
+        .stderr(contains("layer 1 has it, deleted by layer 2, use --layer 1"));
+    run(&image, "cat", &["app"]).code(2).stderr(contains("is a directory"));
+    run(&image, "cat", &["app/link"]).code(2).stderr(contains("symbolic link to /etc/passwd"));
+}
+
+#[test]
+fn extract_writes_a_directory() {
+    let (image, dest) = (image(), tempdir().unwrap());
+    let read = |name: &str| fs::read_to_string(dest.path().join("app").join(name)).ok();
+    let args = ["/app", "-o", dest.path().to_str().unwrap()];
+    run(&image, "extract", &args).success().stderr(contains("2 files written").and(contains("1 links")));
+    assert_eq!([read("config"), read("copy")], [Some("newer".into()), Some("old".into())]);
+    assert_eq!((read("key"), dest.path().join("app/link").symlink_metadata().is_ok()), (None, false));
+
+    run(&image, "extract", &args).code(2).stderr(contains("use --force"));
+    run(&image, "extract", &[&args[..], &["--layer", "1", "--force"]].concat()).success();
+    assert_eq!([read("config"), read("key")], [Some("old".into()), Some("secret".into())]);
+}
+
+#[test]
+fn hostile_names_cannot_leave_the_destination_or_reach_the_terminal() {
+    let layer = tar(&[
+        File("../../up", b"1"),
+        File("/abs", b"2"),
+        Symlink("out", "../.."),
+        File("out/file", b"3"),
+        File("esc\x1b[2J", b"4"),
+    ]);
+    let (image, outer) = (write(&docker_archive(&[layer])), tempdir().unwrap());
+    let dest = outer.path().join("a/b");
+    let _ = run(&image, "extract", &["/", "-o", dest.to_str().unwrap()]);
+    assert_eq!(fs::read_to_string(dest.join("up")).unwrap(), "1");
+    assert_eq!(fs::read_to_string(dest.join("abs")).unwrap(), "2");
+    assert_eq!(fs::read_to_string(dest.join("out/file")).unwrap(), "3");
+    let entries = |dir: &Path| fs::read_dir(dir).unwrap().count();
+    assert_eq!((entries(outer.path()), entries(&outer.path().join("a"))), (1, 1));
+    for args in [&[][..], &["--json"]] {
+        run(&image, "ls", args).success().stdout(contains("\x1b").not().and(contains("1b")));
+    }
+}
+
+#[test]
+fn wrong_input_is_reported() {
+    run(&write(b"text"), "report", &[]).code(2).stderr(contains("cannot open").and(contains("tar archive")));
+}
