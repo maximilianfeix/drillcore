@@ -15,6 +15,8 @@ def run(*command):
 target, out = sys.argv[1], Path(sys.argv[2])
 out.mkdir(parents=True)
 LICENCE = re.compile(r"(licen[cs]e|unlicense|copying|copyright|notice)", re.IGNORECASE)
+# Crates without a licence file, and the crate of the same project that has it.
+ELSEWHERE = {"mimalloc": "libmimalloc-sys"}
 
 # Procedural macros are not in the binary, but they are listed too.
 tree = run("cargo", "tree", "--locked", "--target", target, "-e", "normal", "--prefix", "none", "-f", "{p}")
@@ -29,12 +31,18 @@ with open(out / "crates.txt", "w", encoding="utf-8", newline="\n") as file:
         directory = Path(package["manifest_path"]).parent
         file.write(f"{'=' * 80}\n{package['name']} {package['version']}\n{package['license']}\n")
         file.write(f"{package['repository'] or ''}\nAuthors: {', '.join(package['authors']) or 'not named'}\n")
+        texts = 0
         # Some crates have the licences of other code in them, such as that of mimalloc.
         for path in sorted(p for p in directory.rglob("*") if p.is_file() and LICENCE.match(p.name)):
             if path.suffix == ".rs":
                 continue
             text = path.read_text(encoding="utf-8", errors="replace").strip()
             file.write(f"\n--- {path.relative_to(directory).as_posix()}\n\n{text}\n")
+            texts += 1
+        if texts == 0 and package["name"] in ELSEWHERE:
+            file.write(f"\nThe licence text is that of {ELSEWHERE[package['name']]}.\n")
+        elif texts == 0:
+            sys.exit(f"{package['name']} {package['version']} has no licence file")
         file.write("\n")
 if found != len(used) - 1:
     sys.exit(f"{found} crates found, but {len(used) - 1} are used")
