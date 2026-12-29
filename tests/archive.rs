@@ -120,9 +120,6 @@ fn small_archives_cannot_cause_endless_work() {
     files.push(("blobs/sha256/3".into(), br#"{"manifests":[]}"#.to_vec()));
     let bomb = tar(&files.iter().map(|(n, d)| File(n, d)).collect::<Vec<_>>());
     assert!(format!("{:#}", read(&bomb).unwrap_err()).contains("more than 1000"));
-
-    let bomb = zstd(&tar(&[File("zeros", &vec![0; 50 << 20])]));
-    assert!(format!("{:#}", read(&bomb).unwrap_err()).contains("200 times"));
 }
 
 #[cfg(unix)]

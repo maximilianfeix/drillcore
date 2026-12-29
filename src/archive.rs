@@ -5,7 +5,7 @@ use std::{
     fmt,
     fs::{self, File},
     io::{self, BufReader, Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -18,14 +18,16 @@ use crate::{decode, tarball::Tarball};
 /// Manifests and configs are small. The limit keeps a hostile archive from filling memory.
 const MAX_JSON: u64 = 16 << 20;
 const MAX_INDEX_DEPTH: usize = 4;
-/// Index entries that are followed. They can point to each other's data and so multiply the work.
-const MAX_DESCRIPTORS: usize = 1000;
+/// Manifests and indexes that are read. They can point to each other's data and so multiply the work.
+const MAX_MANIFESTS: usize = 1000;
 /// Docker allows 127.
 const MAX_LAYERS: usize = 1000;
 /// Rough memory for the file lists of all layers, enough for several million files.
 const MAX_METADATA: u64 = 4 << 30;
 /// Real archives shrink to a half or a third when compressed.
 const MAX_EXPANSION: u64 = 200;
+/// Up to this size any expansion is fine.
+const MIN_EXPANDED: u64 = 8 << 30;
 
 /// Which image to read when an archive holds more than one.
 #[derive(Debug, Default, Clone)]
@@ -210,7 +212,7 @@ impl Source {
         Tarball::new(decode::decoder(compressed()?)?).next_entry().context("not a tar archive")?;
         // Blobs are read by offset and in parallel, which needs an uncompressed file.
         let mut plain = tempfile::NamedTempFile::with_prefix("drillcore-")?;
-        let limit = fs::metadata(path)?.len().saturating_mul(MAX_EXPANSION).max(1 << 20);
+        let limit = expansion_limit(fs::metadata(path)?.len());
         let written = io::copy(&mut decode::decoder(compressed()?)?.take(limit), &mut plain)?;
         ensure!(written < limit, "the archive expands to more than {MAX_EXPANSION} times its size");
         let unpacked = plain.into_temp_path();
@@ -259,6 +261,8 @@ impl Source {
         let (file, size) = match self {
             Self::Dir(root) => {
                 // Names and links in the layout must not lead to other files of the user.
+                // A name such as `//server/share` must be refused before the system looks for it.
+                ensure!(is_plain(name), "invalid name {name:?}");
                 let path = root.join(name).canonicalize().with_context(|| format!("{name} is missing"))?;
                 ensure!(path.starts_with(root) && path.is_file(), "{name} is not a file in the layout");
                 let file = File::open(path)?;
@@ -291,7 +295,7 @@ impl Source {
 
     fn has(&self, name: &str) -> bool {
         match self {
-            Self::Dir(root) => root.join(name).is_file(),
+            Self::Dir(root) => is_plain(name) && root.join(name).is_file(),
             Self::Tar { blobs, .. } => blobs.contains_key(name),
         }
     }
@@ -302,11 +306,17 @@ impl Source {
             self.walk(self.json("index.json")?, None, 0, &mut 0, &mut found)?;
         }
         if found.is_empty() && self.has("manifest.json") {
-            for image in self.json::<Vec<DockerManifest>>("manifest.json")? {
+            let images: Vec<DockerManifest> = self.json("manifest.json")?;
+            ensure!(images.len() <= MAX_MANIFESTS, "the archive has more than {MAX_MANIFESTS} images");
+            let mut platforms = HashMap::new();
+            for image in images {
                 let config = normalize(&image.config);
+                if !platforms.contains_key(&config) {
+                    platforms.insert(config.clone(), self.json::<Config>(&config)?.platform());
+                }
                 found.push(Candidate {
                     names: image.repo_tags.unwrap_or_default(),
-                    platform: self.json::<Config>(&config)?.platform(),
+                    platform: platforms[&config].clone(),
                     layers: image.layers.iter().map(|l| (normalize(l), None)).collect(),
                     config,
                     manifest: String::new(),
@@ -327,8 +337,6 @@ impl Source {
     ) -> Result<()> {
         ensure!(depth < MAX_INDEX_DEPTH, "image indexes are nested too deeply");
         for descriptor in index.manifests {
-            *visited += 1;
-            ensure!(*visited <= MAX_DESCRIPTORS, "the archive lists more than {MAX_DESCRIPTORS} images");
             let blob = blob_path(&descriptor.digest)?;
             let attestation = descriptor.annotations.contains_key("vnd.docker.reference.type");
             // Engines list every platform but export only those they have.
@@ -344,6 +352,8 @@ impl Source {
                 known.names.extend(name.map(|n| short(n).to_owned()));
                 continue;
             }
+            *visited += 1;
+            ensure!(*visited <= MAX_MANIFESTS, "the archive has more than {MAX_MANIFESTS} images");
             match self.json::<IndexOrManifest>(&blob)? {
                 IndexOrManifest::Index(inner) => self.walk(inner, name, depth + 1, visited, found)?,
                 IndexOrManifest::Manifest(manifest) => {
@@ -361,6 +371,15 @@ impl Source {
         }
         Ok(())
     }
+}
+
+/// Whether joining `name` to a directory gives a path in that directory.
+fn is_plain(name: &str) -> bool {
+    !name.contains(['\\', ':']) && Path::new(name).components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn expansion_limit(compressed: u64) -> u64 {
+    compressed.saturating_mul(MAX_EXPANSION).max(MIN_EXPANDED)
 }
 
 /// The name as Docker shows it, without the default registry.
@@ -401,7 +420,10 @@ impl fmt::Display for Candidate {
 }
 
 fn choose(mut candidates: Vec<Candidate>, selection: &Selection) -> Result<Candidate> {
-    let all: Vec<String> = candidates.iter().map(ToString::to_string).collect();
+    let mut all: Vec<String> = candidates.iter().take(20).map(ToString::to_string).collect();
+    if candidates.len() > all.len() {
+        all.push(format!("and {} more", candidates.len() - all.len()));
+    }
     let all = all.join(", ");
     let matches =
         |c: &Candidate, wanted: &str| c.platform == wanted || c.platform.starts_with(&format!("{wanted}/"));
@@ -544,6 +566,20 @@ mod tests {
         for bad in ["sha256:../../x", "../x:1", "sha256", "sha256:", ":ab", "sha256:a\\b"] {
             assert!(blob_path(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn names_in_a_layout_cannot_leave_it() {
+        assert!(is_plain("blobs/sha256/ab"));
+        for bad in ["../x", "/x", "//server/share/x", "\\\\server\\share", "C:x", "a/../../x"] {
+            assert!(!is_plain(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn small_archives_may_expand_a_lot() {
+        assert_eq!(expansion_limit(65_000), 8 << 30);
+        assert_eq!(expansion_limit(1 << 30), 200 << 30);
     }
 
     #[test]
