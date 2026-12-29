@@ -1,7 +1,6 @@
 //! Gets images from a container engine through its command line.
 
 use std::{
-    fs::File,
     io::{self, IsTerminal, Read, Seek, Write},
     process::{Command, Stdio},
     thread,
@@ -10,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
+use drillcore::archive::SharedFile;
 
 use crate::{cleanup::unfinished, text::size};
 
@@ -36,8 +36,8 @@ pub fn looks_like_file(target: &str) -> bool {
     archive || target.contains('\\') || target.starts_with(['.', '/', '~'])
 }
 
-/// Exports `image` to a file without a name, which the system deletes when it is closed.
-pub fn save(image: &str, engine: Option<Engine>) -> Result<File> {
+/// Exports `image` to a temporary file.
+pub fn save(image: &str, engine: Option<Engine>) -> Result<SharedFile> {
     ensure!(!image.is_empty() && !image.starts_with('-'), "{image:?} is not an image name");
     let names = names(image);
     let candidates = engine.map_or(Engine::value_variants().to_vec(), |engine| vec![engine]);
@@ -73,13 +73,13 @@ fn names(image: &str) -> Vec<String> {
 }
 
 /// Returns nothing if the engine is not installed.
-fn save_with(engine: &str, image: &str) -> Result<Option<File>> {
-    let archive = tempfile::tempfile()?;
+fn save_with(engine: &str, image: &str) -> Result<Option<SharedFile>> {
+    let archive = SharedFile::temporary()?;
     let mut messages = tempfile::tempfile()?;
     let child = Command::new(engine)
         .args(["save", image])
         .stdin(Stdio::null())
-        .stdout(archive.try_clone()?)
+        .stdout(archive.file().try_clone()?)
         .stderr(messages.try_clone()?)
         .spawn();
     match child {
@@ -94,7 +94,7 @@ fn save_with(engine: &str, image: &str) -> Result<Option<File>> {
         if let Some(status) = status {
             break status;
         }
-        show(&format!("Exporting from {engine}: {}", size(archive.metadata()?.len())));
+        show(&format!("Exporting from {engine}: {}", size(archive.file().metadata()?.len())));
         thread::sleep(Duration::from_millis(50));
     };
     unfinished().engine = None;
