@@ -1,17 +1,23 @@
 //! Command line of drillcore.
 
+mod browser;
 mod commands;
 mod engine;
 mod extract;
 mod text;
+mod tui;
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
 
 use std::{
-    io,
+    io::{self, IsTerminal},
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use drillcore::{
     archive::{self, Image, Selection},
@@ -21,10 +27,13 @@ use tempfile::TempPath;
 
 /// Explore container images layer by layer, including the files a later layer deleted
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version, about, args_conflicts_with_subcommands = true, arg_required_else_help = true)]
+#[command(override_usage = "drillcore [OPTIONS] <TARGET>\n       drillcore <COMMAND> ...")]
 struct Cli {
+    #[command(flatten)]
+    source: Option<Source>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Args)]
@@ -151,7 +160,15 @@ fn layer_index(image: &Image, number: Option<usize>) -> Result<Option<usize>> {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
-    match cli.command {
+    let Some(command) = cli.command else {
+        let source = cli.source.context("no image given")?;
+        let terminal = io::stdout().is_terminal() && io::stdin().is_terminal();
+        ensure!(terminal, "the interface needs a terminal, use `drillcore report` in scripts");
+        let (image, _export) = open(source)?;
+        tui::run(&image, &model(&image))?;
+        return Ok(ExitCode::SUCCESS);
+    };
+    match command {
         Command::Report { source, json, top, max_wasted, min_efficiency } => {
             let (image, _export) = open(source)?;
             let model = model(&image);
