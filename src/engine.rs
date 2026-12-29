@@ -1,20 +1,17 @@
 //! Gets images from a container engine through its command line.
 
 use std::{
-    fs,
-    io::{self, IsTerminal, Read, Seek},
-    path::{Path, PathBuf},
+    fs::File,
+    io::{self, IsTerminal, Read, Seek, Write},
     process::{Command, Stdio},
-    sync::Mutex,
     thread,
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
-use tempfile::{NamedTempFile, TempPath};
 
-use crate::text::size;
+use crate::{cleanup::unfinished, text::size};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum Engine {
@@ -33,18 +30,16 @@ impl Engine {
     }
 }
 
-/// The file that is being written, so that Ctrl-C can remove it.
-static UNFINISHED: Mutex<Option<PathBuf>> = Mutex::new(None);
-
 /// Whether `target` can only mean a file, so that a typing error is not taken for an image name.
 pub fn looks_like_file(target: &str) -> bool {
     let archive = [".tar", ".tar.gz", ".tgz", ".tar.zst"].iter().any(|end| target.ends_with(end));
     archive || target.contains('\\') || target.starts_with(['.', '/', '~'])
 }
 
-/// Exports `image` to a temporary file, which is deleted when the result is dropped.
-pub fn save(image: &str, engine: Option<Engine>) -> Result<TempPath> {
+/// Exports `image` to a file without a name, which the system deletes when it is closed.
+pub fn save(image: &str, engine: Option<Engine>) -> Result<File> {
     ensure!(!image.is_empty() && !image.starts_with('-'), "{image:?} is not an image name");
+    let image = &with_tag(image);
     let candidates = engine.map_or(Engine::value_variants().to_vec(), |engine| vec![engine]);
     for engine in &candidates {
         if let Some(file) = save_with(engine.command(), image)? {
@@ -55,62 +50,55 @@ pub fn save(image: &str, engine: Option<Engine>) -> Result<TempPath> {
     bail!("there is no file {image:?}, and {} is not installed", names.join(" or "))
 }
 
+/// Without a tag, engines would export every image of that name.
+fn with_tag(image: &str) -> String {
+    let name = image.rsplit('/').next().unwrap_or(image);
+    let is_id = (12..=64).contains(&image.len()) && image.bytes().all(|b| b.is_ascii_hexdigit());
+    if name.contains([':', '@']) || is_id { image.into() } else { format!("{image}:latest") }
+}
+
 /// Returns nothing if the engine is not installed.
-fn save_with(engine: &str, image: &str) -> Result<Option<TempPath>> {
-    // Both files are readable only by the user.
-    let archive = NamedTempFile::with_prefix("drillcore-")?;
+fn save_with(engine: &str, image: &str) -> Result<Option<File>> {
+    let archive = tempfile::tempfile()?;
     let mut messages = tempfile::tempfile()?;
-    let _ = ctrlc::set_handler(|| {
-        if let Some(path) = UNFINISHED.lock().ok().and_then(|mut path| path.take()) {
-            let _ = fs::remove_file(path);
-        }
-        std::process::exit(130);
-    });
-    set_unfinished(Some(archive.path().to_owned()));
     let child = Command::new(engine)
         .args(["save", image])
         .stdin(Stdio::null())
-        .stdout(archive.reopen()?)
+        .stdout(archive.try_clone()?)
         .stderr(messages.try_clone()?)
         .spawn();
-    let mut child = match child {
+    match child {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        child => child.with_context(|| format!("cannot start {engine}"))?,
-    };
+        child => unfinished().engine = Some(child.with_context(|| format!("cannot start {engine}"))?),
+    }
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        let status = match &mut unfinished().engine {
+            Some(child) => child.try_wait()?,
+            None => bail!("{engine} was stopped"),
+        };
+        if let Some(status) = status {
             break status;
         }
-        show_progress(engine, archive.path());
+        show_progress(&format!("Exporting from {engine}: {}", size(archive.metadata()?.len())));
         thread::sleep(Duration::from_millis(50));
     };
-    clear_progress();
+    unfinished().engine = None;
+    show_progress("");
     if !status.success() {
-        let mut text = String::new();
+        let mut text = Vec::new();
         messages.rewind()?;
-        messages.take(4096).read_to_string(&mut text).ok();
-        bail!("{engine} cannot export {image:?}: {}", text.split_whitespace().collect::<Vec<_>>().join(" "));
+        messages.take(4096).read_to_end(&mut text)?;
+        let text = String::from_utf8_lossy(&text).split_whitespace().collect::<Vec<_>>().join(" ");
+        let reason = if text.is_empty() { status.to_string() } else { text };
+        bail!("there is no file {image:?}, and {engine} cannot export an image of that name: {reason}");
     }
-    Ok(Some(archive.into_temp_path()))
+    Ok(Some(archive))
 }
 
-/// Remembers a temporary file until the program ends, however it ends.
-fn set_unfinished(path: Option<PathBuf>) {
-    if let Ok(mut unfinished) = UNFINISHED.lock() {
-        *unfinished = path;
-    }
-}
-
-fn show_progress(engine: &str, file: &Path) {
+/// Replaces the progress line on a terminal.
+pub fn show_progress(text: &str) {
     if io::stderr().is_terminal() {
-        let written = fs::metadata(file).map_or(0, |m| m.len());
-        eprint!("\r\x1b[KExporting from {engine}: {}", size(written));
-    }
-}
-
-fn clear_progress() {
-    if io::stderr().is_terminal() {
-        eprint!("\r\x1b[K");
+        let _ = write!(io::stderr(), "\r\x1b[K{text}");
     }
 }
 
@@ -125,6 +113,19 @@ mod tests {
         }
         for image in ["nginx", "nginx:1.27", "ghcr.io/a/b@sha256:12", "localhost:5000/tar"] {
             assert!(!looks_like_file(image), "{image}");
+        }
+    }
+
+    #[test]
+    fn names_without_a_tag_mean_latest() {
+        for (name, full) in [
+            ("nginx", "nginx:latest"),
+            ("localhost:5000/a", "localhost:5000/a:latest"),
+            ("nginx:1", "nginx:1"),
+            ("a@sha256:12", "a@sha256:12"),
+            ("4982316723c1", "4982316723c1"),
+        ] {
+            assert_eq!(with_tag(name), full);
         }
     }
 

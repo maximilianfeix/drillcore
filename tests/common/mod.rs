@@ -12,6 +12,7 @@ pub enum Item<'a> {
     Dir(&'a str),
     Symlink(&'a str, &'a str),
     Hardlink(&'a str, &'a str),
+    Sparse(&'a str),
 }
 pub use Item::*;
 
@@ -24,6 +25,7 @@ pub fn tar(items: &[Item]) -> Vec<u8> {
             Dir(name) => (name, EntryType::Directory, &b""[..], ""),
             Symlink(name, to) => (name, EntryType::Symlink, &b""[..], to),
             Hardlink(name, to) => (name, EntryType::Link, &b""[..], to),
+            Sparse(name) => (name, EntryType::GNUSparse, &b""[..], ""),
         };
         let mut header = Header::new_gnu();
         header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());

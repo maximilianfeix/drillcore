@@ -1,6 +1,7 @@
 //! Command line of drillcore.
 
 mod browser;
+mod cleanup;
 mod commands;
 mod engine;
 mod extract;
@@ -12,7 +13,7 @@ mod tui;
 mod common;
 
 use std::{
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -23,7 +24,6 @@ use drillcore::{
     archive::{self, Image, Selection},
     model::Model,
 };
-use tempfile::TempPath;
 
 /// Explore container images layer by layer, including the files a later layer deleted
 #[derive(Parser)]
@@ -119,12 +119,11 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    cleanup::install();
     match run(Cli::parse()) {
         Ok(code) => code,
         // The reader of our output has seen enough, for example `head`.
-        Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) => {
-            ExitCode::SUCCESS
-        }
+        Err(e) if is_broken_pipe(&e) => ExitCode::SUCCESS,
         Err(e) => {
             complain(&format!("error: {e:#}"));
             ExitCode::from(2)
@@ -132,23 +131,36 @@ fn main() -> ExitCode {
     }
 }
 
+fn is_broken_pipe(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+}
+
 /// Prints one line, so that names from the image cannot add lines of their own.
 fn complain(message: &str) {
-    eprintln!("{}", text::printable(message));
+    // `eprintln` would panic if nobody reads the messages.
+    let _ = writeln!(io::stderr(), "{}", text::printable(message));
 }
 
-/// The second value deletes the export of an engine when it is dropped.
-fn open(source: Source) -> Result<(Image, Option<TempPath>)> {
+fn open(source: Source) -> Result<Image> {
     let selection = Selection { platform: source.platform, name: source.image };
-    let path = Path::new(&source.target);
-    if path.exists() || engine::looks_like_file(&source.target) {
-        return Ok((archive::open(path, &selection)?, None));
+    let target = &source.target;
+    let path = Path::new(target);
+    let named_like_file = engine::looks_like_file(target);
+    if source.engine.is_none() && (named_like_file || path.exists()) {
+        let hint = || format!("{target} is a local file, use --engine for an image of that name");
+        engine::show_progress("Reading the image");
+        let image = archive::open(path, &selection);
+        engine::show_progress("");
+        return if named_like_file { image } else { image.with_context(hint) };
     }
-    let export = engine::save(&source.target, source.engine)?;
-    Ok((archive::open(&export, &selection)?, Some(export)))
+    let export = engine::save(target, source.engine)?;
+    engine::show_progress("Reading the image");
+    let image = archive::open_file(export, &selection);
+    engine::show_progress("");
+    image.with_context(|| format!("cannot use the export of {target}"))
 }
 
-fn model(image: &Image) -> Model<'_> {
+fn model(image: &Image) -> Result<Model<'_>> {
     Model::new(image.layers.iter().map(|l| l.entries.as_slice()))
 }
 
@@ -164,17 +176,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
         let source = cli.source.context("no image given")?;
         let terminal = io::stdout().is_terminal() && io::stdin().is_terminal();
         ensure!(terminal, "the interface needs a terminal, use `drillcore report` in scripts");
-        let (image, _export) = open(source)?;
-        tui::run(&image, &model(&image))?;
+        let image = open(source)?;
+        tui::run(&image, &model(&image)?)?;
         return Ok(ExitCode::SUCCESS);
     };
     match command {
         Command::Report { source, json, top, max_wasted, min_efficiency } => {
-            let (image, _export) = open(source)?;
-            let model = model(&image);
+            let image = open(source)?;
+            let model = model(&image)?;
             let printed = commands::report(&image, &model, top, json);
             let violations = commands::violations(&model, max_wasted, min_efficiency);
             violations.iter().for_each(|v| complain(&format!("limit exceeded: {v}")));
+            if let Some(e) = printed.as_ref().err().filter(|e| !is_broken_pipe(e)) {
+                complain(&format!("error: the report is incomplete: {e:#}"));
+            }
             // The limits count even if nobody reads the report to its end.
             if !violations.is_empty() {
                 return Ok(ExitCode::from(1));
@@ -182,26 +197,27 @@ fn run(cli: Cli) -> Result<ExitCode> {
             printed?;
         }
         Command::Ls { source, path, layer, buried, by_size, json } => {
-            let (image, _export) = open(source)?;
+            let image = open(source)?;
             let options = commands::Listing { layer: layer_index(&image, layer)?, buried, by_size, json };
-            commands::ls(&image, &model(&image), &path, &options)?;
+            if let Some(hint) = commands::ls(&image, &model(&image)?, &path, &options)? {
+                complain(&hint);
+            }
         }
         Command::Cat { source, path, layer } => {
-            let (image, _export) = open(source)?;
-            commands::cat(&image, &model(&image), &path, layer_index(&image, layer)?)?;
+            let image = open(source)?;
+            commands::cat(&image, &model(&image)?, &path, layer_index(&image, layer)?)?;
         }
         Command::Extract { source, path, output, layer, force } => {
-            let (image, _export) = open(source)?;
+            let image = open(source)?;
             let layer = layer_index(&image, layer)?;
-            let outcome = commands::extract(&image, &model(&image), &path, &output, layer, force)?;
-            for (path, error) in &outcome.failed {
-                complain(&format!("/{path}: {error:#}"));
-            }
-            eprintln!("{} files written to {}", outcome.files, output.display());
+            let outcome = commands::extract(&image, &model(&image)?, &path, &output, layer, force)?;
+            outcome.failed.iter().for_each(|error| complain(&format!("{error:#}")));
+            complain(&format!("{} files written to {}", outcome.files, output.display()));
             if outcome.skipped > 0 {
-                eprintln!("{} links or special files skipped", outcome.skipped);
+                complain(&format!("{} links or special files skipped", outcome.skipped));
             }
-            ensure!(outcome.failed.is_empty(), "{} files could not be written", outcome.failed.len());
+            let hint = if outcome.existing > 0 { ", use --force to replace existing files" } else { "" };
+            ensure!(outcome.failed.is_empty(), "the extraction is incomplete{hint}");
         }
     }
     Ok(ExitCode::SUCCESS)

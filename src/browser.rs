@@ -94,15 +94,47 @@ impl<'m> Browser<'m> {
         self.refresh();
     }
 
-    /// Shows only what matches and moves to the first match.
+    /// Shows only what matches and moves to the first match. Without a filter, the selected file stays
+    /// in sight.
     pub fn set_filter(&mut self, filter: &str) {
+        if filter.is_empty() {
+            let mut above = self.selected().map_or(ROOT, |node| self.model.nodes[node].parent);
+            while above != ROOT {
+                self.open.insert(above);
+                above = self.model.nodes[above].parent;
+            }
+        }
         self.filter = filter.to_owned();
         self.refresh();
-        let filter = filter.to_lowercase();
-        let hit = |row: &Row| self.model.nodes[row.node].name.to_lowercase().contains(&filter);
         if !filter.is_empty() {
-            self.cursor = self.rows.iter().position(hit).unwrap_or(0);
+            let filter = filter.to_lowercase();
+            self.cursor = self.rows.iter().position(|row| self.matches(row.node, &filter)).unwrap_or(0);
         }
+    }
+
+    /// Whether the name contains the filter. A filter with slashes is part of a path, and one that
+    /// starts with a slash is a path from the root.
+    fn matches(&self, mut node: usize, filter: &str) -> bool {
+        let Some((above, name)) = filter.rsplit_once('/') else {
+            return self.model.nodes[node].name.to_lowercase().contains(filter);
+        };
+        if !self.model.nodes[node].name.to_lowercase().starts_with(name) {
+            return false;
+        }
+        let mut parts = above.rsplit('/').peekable();
+        while let Some(part) = parts.next() {
+            node = self.model.nodes[node].parent;
+            let name = self.model.nodes[node].name.to_lowercase();
+            let matches = match (parts.peek(), part) {
+                (None, "") => node == ROOT,
+                (None, _) => name.ends_with(part),
+                _ => name == part,
+            };
+            if !matches {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn toggle_sort(&mut self) {
@@ -140,8 +172,9 @@ impl<'m> Browser<'m> {
         if self.view == View::Changes { self.model.change(node, self.layer) } else { None }
     }
 
+    /// A file or link can have children in a view, if a layer replaced the directory they were in.
     pub fn is_dir(&self, node: usize) -> bool {
-        self.has_children(node) || self.version(node).is_some_and(|v| self.model.entry(v).kind == Kind::Dir)
+        self.version(node).is_none_or(|v| self.model.entry(v).kind == Kind::Dir)
     }
 
     pub fn has_children(&self, node: usize) -> bool {
@@ -190,7 +223,7 @@ impl<'m> Browser<'m> {
         let mut matches = vec![filter.is_empty(); nodes.len()];
         if !filter.is_empty() {
             for (id, node) in nodes.iter().enumerate().skip(1) {
-                matches[id] = matches[node.parent] || node.name.to_lowercase().contains(&filter);
+                matches[id] = matches[node.parent] || self.matches(id, &filter);
             }
         }
         self.shown = vec![false; nodes.len()];

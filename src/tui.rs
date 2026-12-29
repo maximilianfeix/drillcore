@@ -3,28 +3,40 @@
 use std::{
     io::{self, Read},
     path::PathBuf,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
     thread,
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use drillcore::{
     archive::{Image, Kind},
     model::{Change, Model, Version, Why},
 };
 use ratatui::{
     Frame,
-    crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    crossterm::{
+        cursor,
+        event::{
+            self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+            KeyModifiers,
+        },
+        execute,
+    },
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph},
+    widgets::{Block, Clear, Paragraph, Wrap},
 };
 
 use crate::{
     browser::{Browser, Row, View},
-    extract,
+    cleanup::{self, unfinished},
+    extract::{self, Cancellable},
     text::{command, mode, printable, printable_line, size},
 };
 
@@ -34,17 +46,22 @@ const MAX_PREVIEW: u64 = 1 << 20;
 const HELP: &str = "\
 Tab          switch between layers and files
 Up/Down j/k  move, also PgUp, PgDn, Home, End
-Right Enter  open a directory or read a file
-Left         close a directory or go up
-1            image up to the selected layer
+Enter        open a directory or read a file
+Right/Left   open or close a directory
+1            the image up to the selected layer
 2            changes of the selected layer:
              + added  ~ modified  - deleted
-3            buried files: they ship with the
-             image, but no container sees them
+3            buried files of all layers
 s            sort by size or name
-/            filter by name, Esc clears it
+/            filter by name, or by path: etc/ssl
 x            extract the selected file or directory
-q            quit";
+Esc          cancel work, clear the filter
+q            quit
+
+Buried files were deleted or replaced by a later
+layer. No container sees them, but everyone who
+has the image can read them. Their size counts
+as wasted.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Focus {
@@ -54,27 +71,51 @@ enum Focus {
 
 enum Mode {
     Normal,
-    Help,
     Filter,
     /// The directory to extract to
     Extract(String),
-    Reader {
-        title: String,
-        lines: Vec<String>,
-        top: usize,
-        left: usize,
-    },
+    Reader(Reader),
+}
+
+struct Reader {
+    title: String,
+    lines: Vec<String>,
+    /// Characters in the longest line
+    width: usize,
+    top: usize,
+    left: usize,
+}
+
+impl Reader {
+    fn new(title: String, lines: Vec<String>) -> Self {
+        let width = lines.iter().map(|line| line.chars().count()).max().unwrap_or(0);
+        Self { title, lines, width, top: 0, left: 0 }
+    }
 }
 
 /// Work that takes too long for the thread that draws.
 enum Job<'m> {
     Read { title: String, version: &'m Version },
-    Extract { selected: Vec<(usize, &'m Version)>, base: usize, dest: PathBuf },
+    Extract { selected: Vec<(usize, &'m Version)>, base: usize, dest: PathBuf, replace: bool },
 }
 
-enum Done {
-    Read { title: String, lines: Vec<String> },
+enum Done<'m> {
+    Read(Reader),
     Message(String),
+    Report(Report<'m>),
+}
+
+/// What went wrong while extracting. It stays on the screen until a key is pressed.
+struct Report<'m> {
+    text: String,
+    /// Extracts the same again and replaces existing files.
+    replace: Option<Job<'m>>,
+}
+
+struct Running<'m> {
+    reads: bool,
+    result: Receiver<Done<'m>>,
+    cancel: Arc<AtomicBool>,
 }
 
 enum Action<'m> {
@@ -91,8 +132,11 @@ struct App<'m> {
     totals: (u64, u64, f64),
     focus: Focus,
     mode: Mode,
+    /// Shown in normal mode until the next key
     message: String,
-    working: bool,
+    /// Shown in normal mode, on top of everything else
+    report: Option<Report<'m>>,
+    running: Option<Running<'m>>,
     colors: bool,
     /// Height of the list or text that has the focus, known after drawing
     page: usize,
@@ -102,72 +146,106 @@ pub fn run(image: &Image, model: &Model) -> Result<()> {
     let colors = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let mut app = App::new(image, model, colors);
     thread::scope(|scope| {
-        let mut pending: Option<Receiver<Done>> = None;
-        Ok(ratatui::run(|terminal| -> io::Result<()> {
+        unfinished().screen = true;
+        let result = ratatui::run(|terminal| -> Result<()> {
+            // Not every terminal can do this.
+            let _ = execute!(io::stdout(), EnableBracketedPaste);
             loop {
                 terminal.draw(|frame| app.draw(frame))?;
-                if let Some(result) = &pending {
-                    match result.try_recv() {
-                        Ok(done) => {
-                            app.finish(done);
-                            pending = None;
-                            continue;
-                        }
-                        Err(TryRecvError::Disconnected) => {
-                            app.finish(Done::Message("the operation failed unexpectedly".into()));
-                            pending = None;
-                            continue;
-                        }
-                        Err(TryRecvError::Empty) if !event::poll(Duration::from_millis(50))? => continue,
-                        Err(TryRecvError::Empty) => {}
-                    }
-                }
-                // Windows also reports when a key is released.
-                let Event::Key(key) = event::read()? else { continue };
-                if key.kind == KeyEventKind::Release {
+                if app.running.is_some() && (app.poll()? || !event::poll(Duration::from_millis(50))?) {
                     continue;
                 }
-                match app.key(key) {
-                    Action::None => {}
-                    Action::Quit => return Ok(()),
-                    Action::Start(job) => {
-                        let (sender, receiver) = mpsc::channel();
-                        scope.spawn(move || sender.send(job.run(image, model)));
-                        pending = Some(receiver);
+                match event::read()? {
+                    // Windows also reports when a key is released.
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        // On Windows pasted text arrives as keys. If more follows at once, this is a line
+                        // break in it and not somebody who wants to start.
+                        let typing = matches!(app.mode, Mode::Extract(_) | Mode::Filter);
+                        if key.code == KeyCode::Enter && typing && event::poll(Duration::ZERO)? {
+                            continue;
+                        }
+                        match app.key(key) {
+                            Action::None => {}
+                            Action::Quit => return Ok(()),
+                            Action::Start(job) => {
+                                let (sender, cancel) = app.attach(&job);
+                                scope.spawn(move || sender.send(job.run(image, model, &cancel)));
+                            }
+                        }
                     }
+                    Event::Paste(text) => app.paste(&text),
+                    _ => {}
                 }
             }
-        })?)
+        });
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
+        unfinished().screen = false;
+        // Do not wait for threads that are still busy.
+        if let Err(error) = &result {
+            crate::complain(&format!("error: {error:#}"));
+            cleanup::exit(2);
+        }
+        match &app.running {
+            None => {}
+            Some(Running { reads: true, .. }) => cleanup::exit(0),
+            Some(_) => {
+                crate::complain("the extraction was cancelled");
+                cleanup::exit(1);
+            }
+        }
+        result
     })
 }
 
-impl Job<'_> {
-    fn run(self, image: &Image, model: &Model) -> Done {
+/// Gives the terminal back when the program is asked to end.
+pub fn leave() {
+    let _ = execute!(io::stdout(), DisableBracketedPaste);
+    ratatui::restore();
+    let _ = execute!(io::stdout(), cursor::Show);
+}
+
+impl<'m> Job<'m> {
+    fn run(self, image: &Image, model: &Model, cancel: &AtomicBool) -> Done<'m> {
         match self {
-            Self::Read { title, version } => match preview(image, model, version) {
-                Ok(lines) => Done::Read { title, lines },
+            Self::Read { title, version } => match preview(image, model, version, cancel) {
+                Ok(lines) => Done::Read(Reader::new(title, lines)),
                 Err(e) => Done::Message(format!("{e:#}")),
             },
-            Self::Extract { selected, base, dest } => {
-                Done::Message(match extract::extract(image, model, &selected, base, &dest, false) {
-                    Err(e) => format!("{e:#}"),
-                    Ok(outcome) => {
-                        let mut text = format!("{} files written to {}", outcome.files, dest.display());
-                        if outcome.skipped > 0 {
-                            text += &format!(", {} links or special files skipped", outcome.skipped);
-                        }
-                        if let Some((path, error)) = outcome.failed.first() {
-                            text += &format!(", {} failed, first /{path}: {error:#}", outcome.failed.len());
-                        }
-                        text
-                    }
-                })
+            Self::Extract { selected, base, dest, replace } => {
+                let outcome = extract::extract(image, model, &selected, base, &dest, replace, cancel);
+                let outcome = match outcome {
+                    Ok(outcome) => outcome,
+                    Err(e) => return Done::Report(Report { text: format!("{e:#}"), replace: None }),
+                };
+                let mut text = format!("{} files written to {}", outcome.files, dest.display());
+                if cancel.load(Ordering::Relaxed) {
+                    return Done::Message(format!("Cancelled, {text}"));
+                }
+                if outcome.skipped > 0 {
+                    text += &format!(", {} links or special files skipped", outcome.skipped);
+                }
+                if outcome.failed.is_empty() {
+                    return Done::Message(text);
+                }
+                text += &format!("\n\nNot everything was written ({} problems):", outcome.failed.len());
+                for error in outcome.failed.iter().take(5) {
+                    // A name must not add lines of its own.
+                    text += &format!("\n{}", printable(&format!("{error:#}")));
+                }
+                if outcome.failed.len() > 5 {
+                    text += "\n…";
+                }
+                let replace = (outcome.existing > 0).then(|| {
+                    text += &format!("\n\nPress r to replace the {} files that exist.", outcome.existing);
+                    Self::Extract { selected, base, dest, replace: true }
+                });
+                Done::Report(Report { text, replace })
             }
         }
     }
 }
 
-fn preview(image: &Image, model: &Model, version: &Version) -> Result<Vec<String>> {
+fn preview(image: &Image, model: &Model, version: &Version, cancel: &AtomicBool) -> Result<Vec<String>> {
     let entry = model.entry(version);
     if let (Kind::Symlink, Some(target)) = (entry.kind, &entry.link) {
         return Ok(vec![format!("symbolic link to {}", printable(target))]);
@@ -175,16 +253,18 @@ fn preview(image: &Image, model: &Model, version: &Version) -> Result<Vec<String
     let (layer, index) = model.content(version).context("this has no content")?;
     let mut data = Vec::new();
     image.read_entries(layer, &[index].into(), |_, content| {
-        content.take(MAX_PREVIEW).read_to_end(&mut data)?;
+        Cancellable { content, cancel }.take(MAX_PREVIEW + 1).read_to_end(&mut data)?;
         Ok(())
     })?;
+    let cut = data.len() as u64 > MAX_PREVIEW;
+    data.truncate(MAX_PREVIEW as usize);
     let mut lines: Vec<String> = if data.contains(&0) {
         data.chunks(16).enumerate().map(|(i, bytes)| hex_line(i * 16, bytes)).collect()
     } else {
         let text = String::from_utf8_lossy(&data);
         text.lines().map(|line| printable_line(line).replace('\t', "    ")).collect()
     };
-    if data.len() as u64 == MAX_PREVIEW {
+    if cut {
         lines.push(format!("(only the first {} are shown)", size(MAX_PREVIEW)));
     }
     if lines.is_empty() {
@@ -212,41 +292,93 @@ impl<'m> App<'m> {
             focus: Focus::Files,
             mode: Mode::Normal,
             message: String::new(),
-            working: false,
+            report: None,
+            running: None,
             colors,
             page: 1,
         }
     }
 
-    fn finish(&mut self, done: Done) {
-        self.working = false;
-        self.message.clear();
+    /// Prepares for the result of `job`.
+    fn attach(&mut self, job: &Job) -> (Sender<Done<'m>>, Arc<AtomicBool>) {
+        let (sender, result) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reads = matches!(job, Job::Read { .. });
+        self.running = Some(Running { reads, result, cancel: cancel.clone() });
+        (sender, cancel)
+    }
+
+    /// Takes the result of the running job if there is one.
+    fn poll(&mut self) -> Result<bool> {
+        let Some(running) = &self.running else { return Ok(false) };
+        let done = match running.result.try_recv() {
+            Ok(done) => done,
+            Err(TryRecvError::Empty) => return Ok(false),
+            Err(TryRecvError::Disconnected) => bail!("the operation failed unexpectedly"),
+        };
+        self.running = None;
         match done {
-            Done::Read { title, lines } => self.mode = Mode::Reader { title, lines, top: 0, left: 0 },
+            // Whoever starts to type does not want to read any more, see `cancel_read`.
+            Done::Read(reader) => self.mode = Mode::Reader(reader),
             Done::Message(text) => self.message = printable(&text).into_owned(),
+            Done::Report(report) => self.report = Some(report),
+        }
+        Ok(true)
+    }
+
+    fn cancel(&mut self) {
+        if let Some(running) = &self.running {
+            running.cancel.store(true, Ordering::Relaxed);
+        }
+        self.cancel_read();
+    }
+
+    /// A file must not appear while the user does something else.
+    fn cancel_read(&mut self) {
+        if let Some(running) = self.running.take_if(|running| running.reads) {
+            running.cancel.store(true, Ordering::Relaxed);
         }
     }
 
-    fn start(&mut self, message: &str, job: Job<'m>) -> Action<'m> {
-        if self.working {
+    fn start(&mut self, job: Job<'m>) -> Action<'m> {
+        self.cancel_read();
+        if self.running.is_some() {
+            self.message = "Wait for the extraction, or cancel it with Esc".into();
             return Action::None;
         }
-        self.working = true;
-        self.message = message.into();
         Action::Start(job)
     }
 
-    fn key(&mut self, key: KeyEvent) -> Action<'m> {
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            return if key.code == KeyCode::Char('c') { Action::Quit } else { Action::None };
+    /// Text that was pasted in one piece. Line breaks in it do not start anything.
+    fn paste(&mut self, text: &str) {
+        let text = text.chars().filter(|c| !c.is_control());
+        match &mut self.mode {
+            Mode::Filter => {
+                let filter = self.browser.filter().chars().chain(text).collect::<String>();
+                self.browser.set_filter(&filter);
+            }
+            Mode::Extract(dest) => dest.extend(text),
+            Mode::Normal | Mode::Reader(_) => {}
         }
-        if !self.working {
-            self.message.clear();
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Action<'m> {
+        // Windows reports AltGr as Ctrl and Alt, and many keyboards need it for `\\` or `~`.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT) {
+            return if key.code == KeyCode::Char('c') { Action::Quit } else { Action::None };
         }
         let page = self.page.max(1);
         match &mut self.mode {
-            Mode::Normal => return self.normal_key(key.code),
-            Mode::Help => self.mode = Mode::Normal,
+            Mode::Normal => {
+                self.message.clear();
+                if let Some(report) = self.report.take() {
+                    return match report.replace {
+                        Some(job) if key.code == KeyCode::Char('r') => self.start(job),
+                        _ => Action::None,
+                    };
+                }
+                return self.normal_key(key.code);
+            }
             Mode::Filter => {
                 let mut filter = self.browser.filter().to_owned();
                 match key.code {
@@ -271,22 +403,22 @@ impl<'m> App<'m> {
                 KeyCode::Backspace => drop(dest.pop()),
                 KeyCode::Char(c) => dest.push(c),
                 KeyCode::Enter => {
-                    let dest = PathBuf::from(if dest.is_empty() { "." } else { dest.as_str() });
+                    let dest = directory(dest);
                     self.mode = Mode::Normal;
                     if let Some(base) = self.browser.selected() {
                         let selected = self.browser.collect(base);
-                        return self.start("Extracting…", Job::Extract { selected, base, dest });
+                        return self.start(Job::Extract { selected, base, dest, replace: false });
                     }
                 }
                 _ => {}
             },
-            Mode::Reader { lines, top, left, .. } => {
-                let last = lines.len().saturating_sub(page);
+            Mode::Reader(reader) => {
+                let last = reader.lines.len().saturating_sub(page);
                 match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
-                    KeyCode::Left | KeyCode::Char('h') => *left = left.saturating_sub(8),
-                    KeyCode::Right | KeyCode::Char('l') => *left += 8,
-                    code => *top = moved(*top, last, page, code).unwrap_or(*top),
+                    KeyCode::Esc | KeyCode::Char('q' | '?') => self.mode = Mode::Normal,
+                    KeyCode::Left | KeyCode::Char('h') => reader.left = reader.left.saturating_sub(8),
+                    KeyCode::Right | KeyCode::Char('l') if reader.left + 8 < reader.width => reader.left += 8,
+                    code => reader.top = moved(reader.top, last, page, code).unwrap_or(reader.top),
                 }
             }
         }
@@ -297,12 +429,18 @@ impl<'m> App<'m> {
         let browser = &mut self.browser;
         match code {
             KeyCode::Char('q') => return Action::Quit,
-            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('?') => {
+                self.cancel_read();
+                self.mode =
+                    Mode::Reader(Reader::new("Help".into(), HELP.lines().map(str::to_owned).collect()));
+            }
             KeyCode::Char('/') => {
+                self.cancel_read();
                 self.focus = Focus::Files;
                 self.mode = Mode::Filter;
             }
-            KeyCode::Esc => browser.set_filter(""),
+            KeyCode::Esc if self.running.is_some() => self.cancel(),
+            KeyCode::Esc if !browser.filter().is_empty() => browser.set_filter(""),
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = if self.focus == Focus::Files { Focus::Layers } else { Focus::Files };
             }
@@ -310,7 +448,10 @@ impl<'m> App<'m> {
             KeyCode::Char('2') => browser.set_view(View::Changes),
             KeyCode::Char('3') => browser.set_view(View::Buried),
             KeyCode::Char('s') => browser.toggle_sort(),
-            KeyCode::Char('x') if browser.selected().is_some() => self.mode = Mode::Extract(".".into()),
+            KeyCode::Char('x') if browser.selected().is_some() => {
+                self.cancel_read();
+                self.mode = Mode::Extract(".".into());
+            }
             _ if self.focus == Focus::Layers => {
                 let last = browser.image.layers.len().saturating_sub(1);
                 if let Some(layer) = moved(browser.layer(), last, self.page, code) {
@@ -322,15 +463,19 @@ impl<'m> App<'m> {
             KeyCode::Left | KeyCode::Char('h') => browser.collapse(),
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
                 let Some(node) = browser.selected() else { return Action::None };
-                if browser.is_dir(node) {
-                    if code == KeyCode::Enter && browser.is_open(node) {
+                if code != KeyCode::Enter && browser.has_children(node) {
+                    browser.expand();
+                } else if browser.is_dir(node) {
+                    if !browser.filter().is_empty() {
+                        self.message = "Esc clears the filter and shows everything in here".into();
+                    } else if browser.is_open(node) {
                         browser.collapse();
                     } else {
                         browser.expand();
                     }
                 } else if let Some(version) = browser.version(node) {
                     let title = format!("/{} from layer {}", browser.model.path(node), version.layer + 1);
-                    return self.start("Reading…", Job::Read { title, version });
+                    return self.start(Job::Read { title, version });
                 }
             }
             _ => {
@@ -357,7 +502,7 @@ impl<'m> App<'m> {
             Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)])
                 .areas(frame.area());
         self.draw_header(frame, top);
-        if let Mode::Reader { .. } = self.mode {
+        if let Mode::Reader(_) = self.mode {
             self.draw_reader(frame, body);
         } else {
             let layers = self.browser.image.layers.len() as u16;
@@ -371,8 +516,8 @@ impl<'m> App<'m> {
             self.draw_files(frame, right);
         }
         self.draw_footer(frame, bottom);
-        if let Mode::Help = self.mode {
-            self.draw_help(frame, body);
+        if let (Mode::Normal, Some(report)) = (&self.mode, &self.report) {
+            self.draw_report(frame, body, report);
         }
     }
 
@@ -432,7 +577,8 @@ impl<'m> App<'m> {
     fn draw_files(&mut self, frame: &mut Frame, area: Rect) {
         let focused = self.focus == Focus::Files;
         let browser = &self.browser;
-        let layer = browser.layer() + 1;
+        let layers = self.browser.image.layers.len();
+        let layer = if layers == 0 { 0 } else { browser.layer() + 1 };
         let tab = |view, text: String| {
             let active = browser.view() == view;
             let style = if active { Style::new().bold().underlined() } else { Style::new() };
@@ -441,19 +587,29 @@ impl<'m> App<'m> {
         let title = [
             tab(View::Image, format!("1 Image up to layer {layer}")),
             tab(View::Changes, format!("2 Changes in layer {layer}")),
-            tab(View::Buried, "3 Buried".into()),
+            tab(View::Buried, "3 Buried in all layers".into()),
         ]
         .concat();
         let block = self.panel(title, focused);
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let [list, details] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
+        let explained = browser.view() == View::Buried && inner.height > 4 && !browser.rows.is_empty();
+        let [head, list, details] = Layout::vertical([
+            Constraint::Length(explained.into()),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        if explained {
+            let text = "Deleted or replaced later, but still in the image for everyone to read:";
+            frame.render_widget(Line::styled(text, self.color(Color::DarkGray)), head);
+        }
         if focused {
             self.page = list.height.into();
         }
         if browser.rows.is_empty() {
             let text = match browser.view() {
-                _ if !browser.filter().is_empty() => "No name matches the filter.",
+                _ if !browser.filter().is_empty() => "Nothing matches the filter.",
                 View::Image => "The image has no files.",
                 View::Changes => "This layer changes no files.",
                 View::Buried => "Nothing is buried. Every file that ships is visible.",
@@ -521,7 +677,7 @@ impl<'m> App<'m> {
         });
         let copies = match browser.copies(node) {
             0 | 1 => String::new(),
-            n => format!(", {} older copies", n - 1),
+            n => format!(", newest of {n} versions with {}", size(entry.size)),
         };
         format!(
             "{} {}:{}  layer {}{fate}{copies}  /{path}",
@@ -533,7 +689,7 @@ impl<'m> App<'m> {
     }
 
     fn draw_reader(&mut self, frame: &mut Frame, area: Rect) {
-        let Mode::Reader { title, lines, top, left } = &self.mode else { return };
+        let Mode::Reader(Reader { title, lines, top, left, .. }) = &self.mode else { return };
         let block = self.panel(vec![Span::raw(format!("{} ", printable(title)))], true);
         let inner = block.inner(area);
         self.page = inner.height.into();
@@ -551,10 +707,23 @@ impl<'m> App<'m> {
                 Line::raw(format!("Filter: {}█  Enter keep  Esc clear", printable(self.browser.filter())))
             }
             Mode::Extract(dest) => {
-                Line::raw(format!("Extract to directory: {}█  Enter start  Esc cancel", printable(dest)))
+                let path = self.browser.selected().map(|n| self.browser.model.path(n)).unwrap_or_default();
+                // The end of what is typed has to stay visible.
+                let room = usize::from(area.width).saturating_sub(42);
+                let (path, dest) =
+                    (tail(&printable(&path), room / 3), tail(&printable(dest), room - room / 3));
+                Line::raw(format!("Extract /{path} to directory: {dest}█  Enter  Esc cancel"))
+            }
+            _ if self.running.as_ref().is_some_and(|r| r.cancel.load(Ordering::Relaxed)) => {
+                Line::styled("Cancelling…", self.color(Color::Yellow))
             }
             _ if !self.message.is_empty() => Line::styled(self.message.clone(), self.color(Color::Yellow)),
-            Mode::Reader { .. } => Line::raw("Arrows PgUp PgDn scroll  Esc back"),
+            Mode::Reader(_) => Line::raw("Arrows PgUp PgDn scroll  Esc back"),
+            _ if self.running.is_some() => {
+                let reads = self.running.as_ref().is_some_and(|running| running.reads);
+                let what = if reads { "Reading…" } else { "Extracting…" };
+                Line::styled(format!("{what}  Esc cancel"), self.color(Color::Yellow))
+            }
             _ if !self.browser.filter().is_empty() => {
                 Line::raw(format!("Filter: {}  Esc clear  ? help", printable(self.browser.filter())))
             }
@@ -565,12 +734,38 @@ impl<'m> App<'m> {
         frame.render_widget(line, area);
     }
 
-    fn draw_help(&self, frame: &mut Frame, area: Rect) {
-        let height = HELP.lines().count() as u16 + 2;
-        let popup = area.centered(Constraint::Length(56), Constraint::Length(height));
+    fn draw_report(&self, frame: &mut Frame, area: Rect, report: &Report) {
+        let width = area.width.saturating_sub(4).min(76);
+        // Lines are wrapped at the width inside the border.
+        let inner = usize::from(width.saturating_sub(2).max(1));
+        let height: usize = report.text.lines().map(|line| line.chars().count() / inner + 1).sum();
+        let height = u16::try_from(height + 2).unwrap_or(u16::MAX);
+        let popup = area.centered(Constraint::Length(width), Constraint::Length(height.min(area.height)));
+        let block = self.panel(vec![Span::raw("Extraction ")], true);
         frame.render_widget(Clear, popup);
-        frame.render_widget(Paragraph::new(HELP).block(self.panel(vec![Span::raw("Help ")], true)), popup);
+        let text = Paragraph::new(report.text.as_str()).wrap(Wrap { trim: false }).block(block);
+        frame.render_widget(text, popup);
     }
+}
+
+/// The directory that somebody typed. A shell would replace `~`, and here no shell is involved.
+fn directory(typed: &str) -> PathBuf {
+    match (typed.strip_prefix('~'), std::env::home_dir()) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ if typed.is_empty() => ".".into(),
+        _ => typed.into(),
+    }
+}
+
+/// The last characters of `text`.
+fn tail(text: &str, width: usize) -> String {
+    let count = text.chars().count();
+    if count <= width {
+        return text.into();
+    }
+    ['…'].into_iter().chain(text.chars().skip(count + 1 - width.max(1))).collect()
 }
 
 fn cursor_line(line: Line<'static>, focused: bool) -> Line<'static> {
@@ -611,8 +806,9 @@ mod tests {
             tar(&[File("etc/motd", b"new"), File("app/bin/tool", &[0, 1, 2]), Symlink("app/l", "/x")]);
         let file = write(&docker_archive(&[base, middle, tar(&[File(".wh.big", b"")])]));
         let image = open(file.path(), &Selection::default()).unwrap();
-        let model = Model::new(image.layers.iter().map(|l| l.entries.as_slice()));
-        let mut tester = Tester { app: App::new(&image, &model, false), width: 80, height: 24 };
+        let model = Model::new(image.layers.iter().map(|l| l.entries.as_slice())).unwrap();
+        let mut tester =
+            Tester { app: App::new(&image, &model, false), width: 80, height: 24, hold: false, held: None };
         tester.screen();
         test(&mut tester);
     }
@@ -621,9 +817,20 @@ mod tests {
         app: App<'m>,
         width: u16,
         height: u16,
+        /// Whether work waits until `release` is called.
+        hold: bool,
+        held: Option<(Job<'m>, Sender<Done<'m>>, Arc<AtomicBool>)>,
     }
 
     impl Tester<'_> {
+        fn release(&mut self) {
+            if let Some((job, sender, cancel)) = self.held.take() {
+                // Nobody waits for work that was cancelled.
+                let _ = sender.send(job.run(self.app.browser.image, self.app.browser.model, &cancel));
+            }
+            self.app.poll().unwrap();
+        }
+
         fn screen(&mut self) -> String {
             let mut terminal = Terminal::new(TestBackend::new(self.width, self.height)).unwrap();
             terminal.draw(|frame| self.app.draw(frame)).unwrap();
@@ -637,8 +844,11 @@ mod tests {
                     Action::None => {}
                     Action::Quit => return false,
                     Action::Start(job) => {
-                        let done = job.run(self.app.browser.image, self.app.browser.model);
-                        self.app.finish(done);
+                        let (sender, cancel) = self.app.attach(&job);
+                        self.held = Some((job, sender, cancel));
+                        if !self.hold {
+                            self.release();
+                        }
                     }
                 }
                 self.screen();
@@ -737,7 +947,7 @@ mod tests {
         with_app(|t| {
             t.type_text("/q");
             assert_eq!(t.app.browser.filter(), "q");
-            t.shows(&["No name matches the filter."]);
+            t.shows(&["Nothing matches the filter."]);
             t.press(&[KeyCode::Enter, KeyCode::Right, KeyCode::Down, KeyCode::Left, KeyCode::Char('x')]);
             t.press(&[KeyCode::Esc]);
             assert_eq!(t.names(), ["app", "etc"]);
@@ -758,6 +968,175 @@ mod tests {
             assert_eq!(std::fs::read(dest.path().join("app/bin/tool")).unwrap(), [0, 1, 2]);
             t.type_text("?");
             t.shows(&["buried files"]);
+            t.type_text("?x");
+            t.press(&[KeyCode::Backspace]);
+            t.type_text(dest.path().to_str().unwrap());
+            t.press(&[KeyCode::Enter]);
+            t.shows(&["0 files written", "exists", "Press r to replace the 1 files that exist."]);
+            std::fs::write(dest.path().join("app/bin/tool"), "old").unwrap();
+            t.type_text("r");
+            assert!(t.app.message.starts_with("1 files written"), "{}", t.app.message);
+            assert_eq!(std::fs::read(dest.path().join("app/bin/tool")).unwrap(), [0, 1, 2]);
         });
+    }
+
+    #[test]
+    fn work_does_not_disturb_typing() {
+        with_app(|t| {
+            let dest = tempfile::tempdir().unwrap();
+            t.hold = true;
+            t.type_text("/motd");
+            t.press(&[KeyCode::Enter, KeyCode::Enter]);
+            t.shows(&["Reading…  Esc cancel"]);
+            // Typing cancels the read.
+            t.type_text("/");
+            t.release();
+            t.type_text("x");
+            assert!(matches!(t.app.mode, Mode::Filter));
+            t.press(&[KeyCode::Esc]);
+
+            t.type_text("x");
+            t.press(&[KeyCode::Backspace]);
+            t.type_text(dest.path().to_str().unwrap());
+            t.press(&[KeyCode::Enter]);
+            t.type_text("/app");
+            t.shows(&["Filter: app"]);
+            t.release();
+            t.type_text("/");
+            t.press(&[KeyCode::Enter]);
+            t.shows(&["1 files written"]);
+            t.press(&[KeyCode::Down]);
+            assert_eq!(t.app.message, "");
+        });
+    }
+
+    #[test]
+    fn work_can_be_cancelled() {
+        with_app(|t| {
+            let dest = tempfile::tempdir().unwrap();
+            t.hold = true;
+            t.type_text("x");
+            t.press(&[KeyCode::Backspace]);
+            t.type_text(dest.path().to_str().unwrap());
+            t.press(&[KeyCode::Enter]);
+            let held = t.held.take();
+            t.press(&[KeyCode::Down, KeyCode::Enter, KeyCode::Down, KeyCode::Enter]);
+            assert!(t.app.message.contains("Wait for the extraction"), "{}", t.app.message);
+            t.held = held;
+            t.press(&[KeyCode::Esc]);
+            t.shows(&["Cancelling…"]);
+            t.release();
+            t.shows(&["Cancelled, 0 files written"]);
+            assert!(!dest.path().join("app/bin/tool").exists());
+        });
+    }
+
+    #[test]
+    fn a_crash_in_the_background_ends_the_interface() {
+        with_app(|t| {
+            t.hold = true;
+            t.type_text("3");
+            t.press(&[KeyCode::Enter]);
+            t.held = None;
+            assert!(t.app.poll().is_err());
+        });
+    }
+
+    #[test]
+    fn keys_with_modifiers() {
+        with_app(|t| {
+            let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+            let alt_gr = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL | KeyModifiers::ALT);
+            t.type_text("x");
+            t.app.key(alt_gr('\\'));
+            t.app.key(ctrl('a'));
+            t.app.paste("a\nb\x1b");
+            assert!(matches!(&t.app.mode, Mode::Extract(dest) if dest == ".\\ab"));
+            assert!(matches!(t.app.key(ctrl('c')), Action::Quit));
+            t.press(&[KeyCode::Esc]);
+            t.type_text("/");
+            t.app.paste("mo\ntd");
+            assert_eq!(t.app.browser.filter(), "motd");
+        });
+    }
+
+    #[test]
+    fn filters_can_be_paths() {
+        with_app(|t| {
+            for (filter, found) in [
+                ("bin/to", &["app", "bin", "tool"][..]),
+                ("P/bin", &["app", "bin", "tool"]),
+                ("/etc", &["etc", "motd"]),
+                ("/bin", &[]),
+                ("etc/", &["etc", "motd"]),
+            ] {
+                t.app.browser.set_filter(filter);
+                assert_eq!(t.names(), found, "{filter}");
+            }
+            // The file that was found is still selected without the filter.
+            t.app.browser.set_filter("tool");
+            t.app.browser.set_filter("");
+            assert_eq!(t.names(), ["app", "bin", "tool", "l", "etc"]);
+            assert_eq!(t.app.browser.cursor, 2);
+        });
+    }
+
+    #[test]
+    fn colours_can_be_turned_off() {
+        with_app(|t| {
+            for colors in [false, true] {
+                t.app.colors = colors;
+                let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+                terminal.draw(|frame| t.app.draw(frame)).unwrap();
+                let colored =
+                    terminal.backend().buffer().content().iter().any(|cell| cell.fg != Color::Reset);
+                assert_eq!(colored, colors);
+            }
+        });
+    }
+
+    #[test]
+    fn a_link_that_replaced_a_directory_is_no_directory() {
+        let base = tar(&[File("d/x", b"1")]);
+        let file = write(&docker_archive(&[base, tar(&[Symlink("d", "e")])]));
+        let image = open(file.path(), &Selection::default()).unwrap();
+        let model = Model::new(image.layers.iter().map(|l| l.entries.as_slice())).unwrap();
+        let mut t =
+            Tester { app: App::new(&image, &model, false), width: 80, height: 24, hold: false, held: None };
+        t.type_text("2");
+        t.shows(&["▸ d -> e"]);
+        t.press(&[KeyCode::Right]);
+        assert_eq!(t.names(), ["d", "x"]);
+        t.press(&[KeyCode::Enter]);
+        t.shows(&["symbolic link to e"]);
+    }
+
+    #[test]
+    fn large_files_are_cut_and_long_lists_scroll() {
+        let limit = MAX_PREVIEW as usize;
+        let (exact, larger) = (vec![b'\n'; limit], vec![b'\n'; limit + 1]);
+        let names: Vec<_> = (0..50).map(|n| format!("n{n:02}")).collect();
+        let mut files = vec![File("exact", &exact), File("larger", &larger)];
+        files.extend(names.iter().map(|name| File(name, b"")));
+        let file = write(&docker_archive(&[tar(&files)]));
+        let image = open(file.path(), &Selection::default()).unwrap();
+        let model = Model::new(image.layers.iter().map(|l| l.entries.as_slice())).unwrap();
+        let mut t =
+            Tester { app: App::new(&image, &model, false), width: 80, height: 24, hold: false, held: None };
+        t.press(&[KeyCode::Enter, KeyCode::End]);
+        t.shows(&["only the first 1.0 MB are shown"]);
+        t.press(&[KeyCode::Esc, KeyCode::Down, KeyCode::Enter, KeyCode::End]);
+        assert!(!t.screen().contains("only the first"));
+        t.press(&[KeyCode::Esc, KeyCode::End]);
+        t.shows(&["n49"]);
+        assert!(!t.screen().contains("exact"));
+    }
+
+    #[test]
+    fn a_tilde_means_the_home_directory() {
+        let home = std::env::home_dir().unwrap();
+        assert_eq!((directory("~"), directory("~/a")), (home.clone(), home.join("a")));
+        assert_eq!((directory("~a"), directory("")), ("~a".into(), ".".into()));
+        assert_eq!((tail("abcdef", 4), tail("äö", 2)), ("…def".into(), "äö".into()));
     }
 }

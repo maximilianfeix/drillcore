@@ -28,8 +28,10 @@ fn escape(text: &str, replace: impl Fn(char) -> String) -> Cow<'_, str> {
 }
 
 fn is_unsafe(c: char) -> bool {
-    // The ranges change the direction of text, so `exe.txt` could be shown for `txt.exe`.
-    c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    // Invisible characters, line separators, and marks that change the direction of text, so that
+    // `exe.txt` could be shown for `txt.exe`.
+    c.is_control()
+        || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
 /// A build instruction on one line.
@@ -62,10 +64,13 @@ pub fn parse_size(text: &str) -> Result<u64> {
         "k" | "kb" => 1000,
         "m" | "mb" => 1000 * 1000,
         "g" | "gb" => 1000 * 1000 * 1000,
+        "t" | "tb" => 1000 * 1000 * 1000 * 1000,
         "kib" => 1 << 10,
         "mib" => 1 << 20,
         "gib" => 1 << 30,
-        _ => anyhow::bail!("unknown unit, use B, kB, MB, GB, KiB, MiB or GiB"),
+        "tib" => 1 << 40,
+        _ if number.is_empty() => anyhow::bail!("expected a number such as 20MB"),
+        _ => anyhow::bail!("unknown unit, use B, kB, MB, GB, TB, KiB, MiB, GiB or TiB"),
     };
     let number: f64 = number.parse().context("expected a number such as 20MB")?;
     Ok((number * factor as f64) as u64)
@@ -75,6 +80,7 @@ pub fn parse_size(text: &str) -> Result<u64> {
 pub fn parse_percent(text: &str) -> Result<f64> {
     let number: f64 = text.trim_end_matches('%').trim().parse().context("expected a number such as 95")?;
     ensure!((0.0..=100.0).contains(&number), "expected a value from 0 to 100");
+    ensure!(number == 0.0 || number >= 1.0, "expected a percentage such as 95, not a fraction");
     Ok(number)
 }
 
@@ -98,6 +104,7 @@ mod tests {
     #[test]
     fn names_cannot_control_the_terminal() {
         assert_eq!(printable("a\x1b[2Jb\n\u{9b}\u{202e}ä"), "a\\u{1b}[2Jb\\u{a}\\u{9b}\\u{202e}ä");
+        assert!("\u{61c}\u{200b}\u{200f}\u{2028}\u{2029}\u{2060}\u{feff}".chars().all(is_unsafe));
         assert_eq!(printable_line("a\tb\r"), "a\tb\\u{d}");
         let json = printable_json("{\n\"a\u{9b}\u{202e}\": 1}").into_owned();
         assert_eq!(json, "{\n\"a\\u009b\\u202e\": 1}");
@@ -118,14 +125,16 @@ mod tests {
 
     #[test]
     fn limits_are_parsed() {
-        for (text, bytes) in [("500", 500), ("20MB", 20_000_000), ("1.5 KiB", 1536), ("0", 0)] {
+        for (text, bytes) in
+            [("500", 500), ("20MB", 20_000_000), ("1.5 KiB", 1536), ("0", 0), ("1TB", 10u64.pow(12))]
+        {
             assert_eq!(parse_size(text).unwrap(), bytes);
         }
         for bad in ["", "MB", "-1", "5 parsecs", "1.2.3"] {
             assert!(parse_size(bad).is_err(), "{bad}");
         }
         assert_eq!(parse_percent("95%").unwrap(), 95.0);
-        assert!(parse_percent("101").is_err() && parse_percent("NaN").is_err());
+        assert!(["101", "NaN", "0.99", "-1"].iter().all(|bad| parse_percent(bad).is_err()));
     }
 
     #[test]
