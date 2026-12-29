@@ -182,8 +182,13 @@ pub fn violations(model: &Model, max_wasted: Option<u64>, min_efficiency: Option
     if let Some(max) = max_wasted.filter(|&max| wasted > max) {
         found.push(format!("{wasted} bytes wasted, allowed are {max}"));
     }
-    if let Some(min) = min_efficiency.filter(|&min| efficiency < min) {
-        found.push(format!("efficiency is {efficiency:.2} %, required is {min} %"));
+    // The tolerance is for limits that are met exactly.
+    if let Some(min) = min_efficiency.filter(|&min| efficiency < min - 1e-9) {
+        // Rounded down, so that it never looks as if the limit was met.
+        found.push(format!(
+            "efficiency is {:.2} %, required is {min} %",
+            (efficiency * 100.0).floor() / 100.0
+        ));
     }
     found
 }
@@ -195,7 +200,8 @@ pub struct Listing {
     pub json: bool,
 }
 
-pub fn ls(image: &Image, model: &Model, path: &str, options: &Listing) -> Result<()> {
+/// Returns a hint if nothing matches because a later layer deleted it.
+pub fn ls(image: &Image, model: &Model, path: &str, options: &Listing) -> Result<Option<String>> {
     let base = find(model, path)?;
     let last = image.layers.len().saturating_sub(1);
     let mut found = Vec::new();
@@ -209,10 +215,13 @@ pub fn ls(image: &Image, model: &Model, path: &str, options: &Listing) -> Result
     if options.by_size {
         found.sort_by_key(|(_, v)| Reverse(model.entry(v).size));
     }
+    let hint =
+        (found.is_empty() && base != ROOT && !options.buried).then(|| missing(model, base, options.layer));
     let mut out = io::BufWriter::new(io::stdout().lock());
     let files = found.into_iter().map(|(node, v)| File::new(model, node, v));
     if options.json {
-        return write_json(&mut out, &files.collect::<Vec<_>>());
+        write_json(&mut out, &files.collect::<Vec<_>>())?;
+        return Ok(hint);
     }
     for file in files {
         let entry_mode = mode(kind(file.kind), file.mode);
@@ -223,7 +232,8 @@ pub fn ls(image: &Image, model: &Model, path: &str, options: &Listing) -> Result
         }
         writeln!(out, "  (layer {}{})", file.layer, file.fate())?;
     }
-    Ok(out.flush()?)
+    out.flush()?;
+    Ok(hint)
 }
 
 fn kind(name: &str) -> Kind {
@@ -284,11 +294,26 @@ pub fn extract(
     let mut selected = Vec::new();
     walk(model, base, |node| selected.extend(version(image, model, node, layer).map(|v| (node, v))));
     ensure!(!selected.is_empty(), missing(model, base, layer));
+    if let [(_, version)] = selected[..]
+        && let (Kind::Symlink, Some(link)) = (model.entry(version).kind, &model.entry(version).link)
+    {
+        bail!("/{} is a symbolic link to {link}, links are not extracted", model.path(base));
+    }
     extract::extract(image, model, &selected, base, dest, force)
 }
 
 fn find(model: &Model, path: &str) -> Result<usize> {
-    model.find(path).with_context(|| format!("no layer contains {path}"))
+    if let Some(node) = model.find(path) {
+        return Ok(node);
+    }
+    for (end, _) in path.match_indices('/') {
+        let Some(node) = model.find(&path[..end]) else { break };
+        let entry = model.nodes[node].versions.last().map(|v| model.entry(v));
+        if let Some(link) = entry.filter(|e| e.kind == Kind::Symlink).and_then(|e| e.link.as_deref()) {
+            bail!("no layer contains {path}, but /{} is a symbolic link to {link}", model.path(node));
+        }
+    }
+    bail!("no layer contains {path}")
 }
 
 /// The version that `layer` shipped, or without a layer the visible one.
@@ -308,6 +333,15 @@ fn missing(model: &Model, node: usize, layer: Option<usize>) -> String {
     };
     for file in model.nodes[node].versions.iter().map(|v| File::new(model, node, v)) {
         message += &format!("; layer {} has it{}, use --layer {0}", file.layer, file.fate());
+    }
+    if model.nodes[node].versions.is_empty() {
+        // A directory that no layer lists. Name the first file in it.
+        let mut below = None;
+        walk(model, node, |n| below = below.or(model.nodes[n].versions.last().map(|v| (n, v))));
+        if let Some((node, version)) = below {
+            let file = File::new(model, node, version);
+            message += &format!("; layer {} has {}{}, use --layer {0}", file.layer, file.path, file.fate());
+        }
     }
     message
 }
