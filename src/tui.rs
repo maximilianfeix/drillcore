@@ -380,8 +380,12 @@ impl<'m> App<'m> {
         let image = self.browser.image;
         let (total, wasted, efficiency) = self.totals;
         let name = printable(image.name.as_deref().unwrap_or("unnamed image")).into_owned();
-        let facts =
-            format!("{}  {} wasted  {:.1} % efficient ", size(total), size(wasted), efficiency * 100.0);
+        let facts = if area.width < 100 {
+            format!("  {} of {} wasted ", size(wasted), size(total))
+        } else {
+            let efficiency = efficiency * 100.0;
+            format!("  {}  {} wasted  {efficiency:.1} % efficient ", size(total), size(wasted))
+        };
         let [left, right] =
             Layout::horizontal([Constraint::Fill(1), Constraint::Length(facts.chars().count() as u16)])
                 .areas(area);
@@ -409,17 +413,19 @@ impl<'m> App<'m> {
         }
         let selected = self.browser.layer();
         let layers = self.browser.image.layers.iter().enumerate();
-        let lines = layers.skip(top(selected, list.height)).take(list.height.into()).map(|(i, layer)| {
-            let bytes = layer.entries.iter().fold(0, |sum: u64, e| sum.saturating_add(e.size));
-            let wasted = self.wasted[i];
-            let warning = if wasted > 0 { self.color(Color::Yellow) } else { Style::new() };
-            let line = Line::from(vec![
-                Span::raw(format!("{:>3} {:>10} ", i + 1, size(bytes))),
-                Span::styled(format!("{:>10}", size(wasted)), warning),
-                Span::raw(format!("  {}", command(&layer.command, 300))),
-            ]);
-            if i == selected { cursor_line(line, focused) } else { line }
-        });
+        let lines = layers.skip(top(selected, list.height, self.wasted.len())).take(list.height.into()).map(
+            |(i, layer)| {
+                let bytes = layer.entries.iter().fold(0, |sum: u64, e| sum.saturating_add(e.size));
+                let wasted = self.wasted[i];
+                let warning = if wasted > 0 { self.color(Color::Yellow) } else { Style::new() };
+                let line = Line::from(vec![
+                    Span::raw(format!("{:>3} {:>10} ", i + 1, size(bytes))),
+                    Span::styled(format!("{:>10}", size(wasted)), warning),
+                    Span::raw(format!("  {}", command(&layer.command, 300))),
+                ]);
+                if i == selected { cursor_line(line, focused) } else { line }
+            },
+        );
         frame.render_widget(Paragraph::new(lines.collect::<Vec<_>>()), list);
     }
 
@@ -455,7 +461,7 @@ impl<'m> App<'m> {
             frame.render_widget(text, list);
             return;
         }
-        let first = top(browser.cursor, list.height);
+        let first = top(browser.cursor, list.height, browser.rows.len());
         let rows = browser.rows.iter().enumerate().skip(first).take(list.height.into());
         let lines = rows.map(|(i, row)| {
             let line = self.file_line(row);
@@ -539,7 +545,7 @@ impl<'m> App<'m> {
     }
 
     fn draw_footer(&self, frame: &mut Frame, area: Rect) {
-        let sort = if self.browser.by_size() { "sort by name" } else { "sort by size" };
+        let sort = if self.browser.by_size() { "by name" } else { "by size" };
         let line = match &self.mode {
             Mode::Filter => {
                 Line::raw(format!("Filter: {}█  Enter keep  Esc clear", printable(self.browser.filter())))
@@ -553,7 +559,7 @@ impl<'m> App<'m> {
                 Line::raw(format!("Filter: {}  Esc clear  ? help", printable(self.browser.filter())))
             }
             _ => Line::raw(format!(
-                "Tab panel  Enter open  1 2 3 view  / filter  s {sort}  x extract  ? help  q quit"
+                "Tab panel  Enter open  1-3 view  / filter  s {sort}  x extract  ? help  q quit"
             )),
         };
         frame.render_widget(line, area);
@@ -571,9 +577,10 @@ fn cursor_line(line: Line<'static>, focused: bool) -> Line<'static> {
     line.style(if focused { Modifier::REVERSED } else { Modifier::UNDERLINED })
 }
 
-/// The first visible line, so that the cursor is in the middle where possible.
-fn top(cursor: usize, height: u16) -> usize {
-    cursor.saturating_sub(usize::from(height) / 2)
+/// The first visible line. The cursor is in the middle except near both ends of the list.
+fn top(cursor: usize, height: u16, count: usize) -> usize {
+    let height = usize::from(height);
+    cursor.saturating_sub(height / 2).min(count.saturating_sub(height))
 }
 
 fn moved(at: usize, last: usize, page: usize, code: KeyCode) -> Option<usize> {
@@ -659,11 +666,17 @@ mod tests {
     #[test]
     fn the_first_screen_shows_the_whole_picture() {
         with_app(|t| {
-            t.shows(&["app:1  linux/amd64", "5.0 kB wasted", "RUN step 2", "1 Image up to layer 3"]);
-            t.shows(&["▸ app/", "▸ etc/", "? help"]);
+            t.shows(&[
+                "app:1  linux/amd64",
+                "5.0 kB of 5.0 kB wasted",
+                "RUN step 1",
+                "RUN step 3",
+                "1 Image up to layer 3",
+            ]);
+            t.shows(&["▸ app/", "▸ etc/", "? help  q quit"]);
             assert_eq!(t.names(), ["app", "etc"]);
             t.width = 140;
-            t.shows(&["RUN step 2", "▸ app/"]);
+            t.shows(&["RUN step 1", "5.0 kB wasted", "▸ app/"]);
             for (width, height) in [(1, 1), (10, 3), (30, 8), (200, 3)] {
                 (t.width, t.height) = (width, height);
                 t.screen();
@@ -699,7 +712,7 @@ mod tests {
             t.press(&[KeyCode::Left, KeyCode::Left, KeyCode::Left, KeyCode::Left]);
             assert_eq!((t.names(), t.app.browser.cursor), (vec!["app", "etc"], 0));
             t.type_text("s");
-            t.shows(&["sort by size"]);
+            t.shows(&["s by size"]);
         });
     }
 
