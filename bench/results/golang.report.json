@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "image": "golang:1.27.5-trixie",
+  "platform": "linux/amd64",
+  "stored_bytes": 317055827,
+  "total_bytes": 887275357,
+  "wasted_bytes": 4501802,
+  "efficiency": 0.9949262627836062,
+  "layers": [
+    {
+      "layer": 1,
+      "command": "# debian.sh --arch 'amd64' out/ 'trixie' '@1797552000'",
+      "entries": 5451,
+      "stored_bytes": 49503992,
+      "total_bytes": 120411905,
+      "wasted_bytes": 1965235
+    },
+    {
+      "layer": 2,
+      "command": "RUN set -eux; \tapt-get update; \tapt-get install -y --no-install-recommends \t\tca-certificates \t\tcurl \t\tgnupg \t\tnetbase \t\tsq \t\twget \t; \tapt-get dist-clean",
+      "entries": 2063,
+      "stored_bytes": 25619242,
+      "total_bytes": 60057511,
+      "wasted_bytes": 2055319
+    },
+    {
+      "layer": 3,
+      "command": "RUN set -eux; \tapt-get update; \tapt-get install -y --no-install-recommends \t\tgit \t\tmercurial \t\topenssh-client \t\tsubversion \t\t\t\tprocps \t; \tapt-get dist-clean",
+      "entries": 6887,
+      "stored_bytes": 68012946,
+      "total_bytes": 185726337,
+      "wasted_bytes": 481248
+    },
+    {
+      "layer": 4,
+      "command": "RUN set -eux; \tapt-get update; \tapt-get install -y --no-install-recommends \t\tg++ \t\tgcc \t\tlibc6-dev \t\tmake \t\tpkgconf \t; \tdpkgArch=\"$(dpkg --print-architecture)\"; \tif [ \"$dpkgArch\" = 'arm64' ]; then \t\tapt-get install -y --no-install-recommends binutils-gold; \tfi; \trm -rf /var/lib/apt/lists/*",
+      "entries": 5341,
+      "stored_bytes": 102611776,
+      "total_bytes": 276483677,
+      "wasted_bytes": 0
+    },
+    {
+      "layer": 5,
+      "command": "COPY /target/ /",
+      "entries": 17393,
+      "stored_bytes": 71307713,
+      "total_bytes": 244595927,
+      "wasted_bytes": 0
+    },
+    {
+      "layer": 6,
+      "command": "RUN mkdir -p \"$GOPATH/src\" \"$GOPATH/bin\" && chmod -R 1777 \"$GOPATH\"",
+      "entries": 3,
+      "stored_bytes": 126,
+      "total_bytes": 0,
+      "wasted_bytes": 0
+    },
+    {
+      "layer": 7,
+      "command": "WORKDIR /go",
+      "entries": 0,
+      "stored_bytes": 32,
+      "total_bytes": 0,
+      "wasted_bytes": 0
+    }
+  ],
+  "wasted_files": 45,
+  "largest_wasted": []
+}
