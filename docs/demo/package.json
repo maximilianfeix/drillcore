@@ -1,0 +1,7 @@
+{
+  "name": "shop",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": { "build": "node -e \"require('fs').writeFileSync('build.txt', 'done')\"" },
+  "dependencies": { "express": "5.1.0" }
+}

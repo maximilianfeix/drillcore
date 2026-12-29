@@ -1,0 +1,15 @@
+# Changelog
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+First release.
+
+- Terminal interface with a list of layers and a file tree with folder sizes. Views for the image up to a layer,
+  the changes of a layer, and the files that ship although a later layer deleted or replaced them
+- `report` lists layers and wasted space, as text or JSON, and can fail in CI with `--max-wasted` and `--min-efficiency`
+- `ls`, `cat` and `extract` work on any layer, including deleted files
+- Reads images from Docker, Podman and nerdctl, archives from `docker save`, OCI archives and OCI layout directories,
+  with uncompressed, gzip or zstd layers
