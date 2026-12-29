@@ -11,7 +11,7 @@ Images come from strangers, so every byte of an archive is treated as hostile.
 
 | Attack | Defence |
 | --- | --- |
-| Memory corruption | No `unsafe` code in drillcore. Decompression is written in Rust too. The Linux files use an allocator in C, [mimalloc](https://github.com/microsoft/mimalloc) |
+| Memory corruption | No `unsafe` code in drillcore. Decompression is written in Rust too. |
 | Archives that hide files from inspection | Own tar reader that follows Go's `archive/tar`, which container engines use |
 | Damaged or cut layers | An error that names the layer. gzip and zstd checksums are verified |
 | Huge names, file lists or indexes | Fixed limits: 1 MiB per attribute, 4096 bytes per path, 4 GiB for all file lists, 1000 manifests |
@@ -24,6 +24,8 @@ Images come from strangers, so every byte of an archive is treated as hostile.
 
 ## What it does not do
 
+- The Linux files use the allocator [mimalloc](https://github.com/microsoft/mimalloc), which is written in C, without its
+  optional hardening against memory errors.
 - It does not verify signatures, or that layers match their digests. A file on disk is taken as it is.
 - It does not run anything from an image, but it does run `docker`, `podman` or `nerdctl` if you give it an image name.
 - Extraction assumes that no other program changes the destination at the same time.
