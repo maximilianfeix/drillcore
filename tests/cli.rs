@@ -267,6 +267,7 @@ fn images_come_from_docker() {
     command(&["cat", "drillcore-test:1", "/hello"]).success().stdout("from docker");
     docker(&["rmi", "drillcore-test:1"]);
     command(&["cat", "drillcore-test:1", "/hello"]).code(2).stderr(contains("docker cannot export"));
+}
 
 /// A signal that is ignored when the program starts, as with `nohup`, stays ignored.
 #[cfg(target_os = "linux")]
