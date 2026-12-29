@@ -22,7 +22,7 @@ The files are not signed by Apple or Microsoft. If macOS refuses to start drillc
 With [Rust](https://rustup.rs) 1.90 or newer you can build it yourself:
 
 ```sh
-cargo install --locked --git https://github.com/maximilianfeix/drillcore --tag v0.1.0
+cargo install --locked --git https://github.com/maximilianfeix/drillcore --tag v0.1.0 drillcore
 ```
 
 | System | x86-64 | ARM64 |
