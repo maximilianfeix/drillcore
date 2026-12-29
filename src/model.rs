@@ -17,8 +17,9 @@ pub const ROOT: usize = 0;
 /// Real archives link to the first copy. The limit keeps a hostile chain of links from taking forever.
 /// The content behind a longer chain counts as unknown.
 const MAX_LINKS: usize = 40;
-/// Path components that are looked up behind symbolic links, for all layers together.
-const MAX_LINK_STEPS: usize = 50_000_000;
+/// Path components behind symbolic links, for all layers together. Each can cost time and a node, and a
+/// small archive can ask for very many. Links are not followed after that.
+const MAX_LINK_STEPS: usize = 5_000_000;
 
 pub struct Model<'a> {
     layers: Vec<&'a [Entry]>,
@@ -179,9 +180,6 @@ impl<'a> Model<'a> {
         let mut replaced = vec![0];
         let mut links = 0;
         while let Some(name) = pending.pop() {
-            if links > 0 {
-                paths.link_steps += 1;
-            }
             match name {
                 "" | "." => continue,
                 ".." => {
@@ -212,6 +210,7 @@ impl<'a> Model<'a> {
             {
                 if links < MAX_LINKS && paths.link_steps < MAX_LINK_STEPS {
                     links += 1;
+                    paths.link_steps += target.split('/').count() + pending.len();
                     if target.starts_with('/') {
                         at = ROOT;
                         replaced = vec![0];
@@ -600,6 +599,14 @@ mod tests {
         let mut circle = vec![symlink("a", &"b/../".repeat(800)), symlink("b", "a")];
         circle.extend((0..100_000).map(|n| file(&format!("a/{n}"), 1)));
         assert_eq!(model(&[circle]).total_bytes(), 100_000);
+        // Every entry would add a thousand directories behind the link.
+        let mut deep = vec![symlink("l", &"d/".repeat(2000))];
+        deep.extend((0..100_000).map(|n| symlink(&format!("l/{n}"), &format!("{n}/").repeat(300))));
+        deep.extend((0..100_000).map(|n| file(&format!("l/{n}/x"), 1)));
+        let layers = [deep];
+        let model = model(&layers);
+        assert_eq!(model.total_bytes(), 100_000);
+        assert!(model.nodes.len() < MAX_LINK_STEPS + 400_000);
     }
 
     #[test]
