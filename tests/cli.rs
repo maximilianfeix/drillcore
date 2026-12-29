@@ -53,6 +53,18 @@ fn limits_set_the_exit_code() {
 }
 
 #[test]
+fn limits_count_even_if_the_output_is_not_read() {
+    let image = image();
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("drillcore"))
+        .args(["report", image.path().to_str().unwrap(), "--max-wasted", "5"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+}
+
+#[test]
 fn ls_filters_by_state_and_layer() {
     let image = image();
     let names = |args: &[&str]| -> Vec<String> {

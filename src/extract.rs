@@ -1,6 +1,6 @@
 //! Writes files from an image to disk without trusting any name in it.
 //!
-//! Links are never created, and existing links below the destination are never followed, so nothing
+//! Symbolic links are never created, and existing links below the destination are never followed, so nothing
 //! can be written elsewhere. Owner and special mode bits are not restored.
 
 use std::{
@@ -62,9 +62,7 @@ pub fn extract(
             for (path, mode) in &wanted[&(layer, entry)] {
                 let written = match &first {
                     None => target.file(relative(path, &above), *mode, content),
-                    Some(first) => fs::File::open(first)
-                        .map_err(Into::into)
-                        .and_then(|mut copy| target.file(relative(path, &above), *mode, &mut copy)),
+                    Some(first) => target.link(relative(path, &above), first),
                 };
                 match written {
                     Ok(file) => {
@@ -110,13 +108,29 @@ impl Target<'_> {
         Ok(dir)
     }
 
-    fn file(&mut self, path: &str, mode: u32, content: &mut dyn Read) -> Result<PathBuf> {
+    /// Creates the directory for a file and makes room for it if that is allowed.
+    fn prepare(&mut self, path: &str) -> Result<PathBuf> {
         let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
         check_name(name, cfg!(windows))?;
         let file = self.dir(above)?.join(name);
-        if self.force && fs::symlink_metadata(&file).is_ok_and(|found| !found.is_dir()) {
-            fs::remove_file(&file)?;
+        match fs::symlink_metadata(&file) {
+            Err(_) => {}
+            Ok(found) if found.is_dir() => bail!("{} is a directory", file.display()),
+            Ok(_) if self.force => fs::remove_file(&file)?,
+            Ok(_) => bail!("{} exists, use --force to replace it", file.display()),
         }
+        Ok(file)
+    }
+
+    /// Copies would let a small image with many links fill the disk.
+    fn link(&mut self, path: &str, first: &Path) -> Result<PathBuf> {
+        let file = self.prepare(path)?;
+        fs::hard_link(first, &file).with_context(|| format!("cannot link {}", file.display()))?;
+        Ok(file)
+    }
+
+    fn file(&mut self, path: &str, mode: u32, content: &mut dyn Read) -> Result<PathBuf> {
+        let file = self.prepare(path)?;
         let mut options = OpenOptions::new();
         // This also refuses to write through a link.
         options.write(true).create_new(true);
@@ -124,12 +138,7 @@ impl Target<'_> {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode & 0o777);
         #[cfg(not(unix))]
         let _ = mode;
-        let mut output = match options.open(&file) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && !self.force => {
-                bail!("{} exists, use --force to replace it", file.display())
-            }
-            result => result.with_context(|| format!("cannot create {}", file.display()))?,
-        };
+        let mut output = options.open(&file).with_context(|| format!("cannot create {}", file.display()))?;
         if let Err(error) = io::copy(content, &mut output) {
             drop(output);
             let _ = fs::remove_file(&file);

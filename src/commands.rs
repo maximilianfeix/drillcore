@@ -307,7 +307,7 @@ fn missing(model: &Model, node: usize, layer: Option<usize>) -> String {
         None => format!("/{path} is not visible in the final image"),
     };
     for file in model.nodes[node].versions.iter().map(|v| File::new(model, node, v)) {
-        message += &format!("\nlayer {} has it{}, use --layer {0}", file.layer, file.fate());
+        message += &format!("; layer {} has it{}, use --layer {0}", file.layer, file.fate());
     }
     message
 }

@@ -123,10 +123,9 @@ fn main() -> ExitCode {
     }
 }
 
+/// Prints one line, so that names from the image cannot add lines of their own.
 fn complain(message: &str) {
-    for line in message.lines() {
-        eprintln!("{}", text::printable(line));
-    }
+    eprintln!("{}", text::printable(message));
 }
 
 /// The second value deletes the export of an engine when it is dropped.
@@ -156,10 +155,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Report { source, json, top, max_wasted, min_efficiency } => {
             let (image, _export) = open(source)?;
             let model = model(&image);
-            commands::report(&image, &model, top, json)?;
+            let printed = commands::report(&image, &model, top, json);
             let violations = commands::violations(&model, max_wasted, min_efficiency);
             violations.iter().for_each(|v| complain(&format!("limit exceeded: {v}")));
-            return Ok(if violations.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) });
+            // The limits count even if nobody reads the report to its end.
+            if !violations.is_empty() {
+                return Ok(ExitCode::from(1));
+            }
+            printed?;
         }
         Command::Ls { source, path, layer, buried, by_size, json } => {
             let (image, _export) = open(source)?;

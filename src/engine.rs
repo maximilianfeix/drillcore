@@ -89,7 +89,7 @@ fn save_with(engine: &str, image: &str) -> Result<Option<TempPath>> {
         let mut text = String::new();
         messages.rewind()?;
         messages.take(4096).read_to_string(&mut text).ok();
-        bail!("{engine} cannot export {image:?}: {}", text.trim());
+        bail!("{engine} cannot export {image:?}: {}", text.split_whitespace().collect::<Vec<_>>().join(" "));
     }
     Ok(Some(archive.into_temp_path()))
 }
