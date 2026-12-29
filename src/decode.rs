@@ -1,0 +1,148 @@
+//! Layer decompression. The format is detected from the content because media types are often wrong.
+
+use std::io::{self, BufRead, Chain, Cursor, Read};
+
+use flate2::bufread::MultiGzDecoder;
+use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
+
+const GZIP: [u8; 2] = [0x1f, 0x8b];
+const ZSTD: u32 = 0xfd2f_b528;
+/// Skippable frames use the magic numbers 0x184D2A50 to 0x184D2A5F. Chunked zstd layers contain them.
+const ZSTD_SKIPPABLE: u32 = 0x184d_2a50;
+
+type WithMagic<R> = Chain<Cursor<[u8; 4]>, R>;
+
+/// Returns a reader over the uncompressed bytes of `input`.
+pub fn decoder<'a, R: BufRead + Send + 'a>(mut input: R) -> io::Result<Box<dyn Read + Send + 'a>> {
+    let mut magic = [0; 4];
+    let read = read_up_to(&mut input, &mut magic)?;
+    let whole = Cursor::new(magic).take(read as u64).chain(input);
+    if magic[..2] == GZIP {
+        return Ok(Box::new(MultiGzDecoder::new(whole)));
+    }
+    if read == 4 && is_zstd(magic) {
+        return Ok(Box::new(ZstdFrames { state: Some(State::Between(whole)) }));
+    }
+    Ok(Box::new(whole))
+}
+
+pub fn is_compressed(magic: &[u8]) -> bool {
+    magic.starts_with(&GZIP) || magic.first_chunk().is_some_and(|m| is_zstd(*m))
+}
+
+fn is_zstd(magic: [u8; 4]) -> bool {
+    let number = u32::from_le_bytes(magic);
+    number == ZSTD || number & !0xf == ZSTD_SKIPPABLE
+}
+
+fn read_up_to(input: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match input.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// `StreamingDecoder` stops after one frame. Layers may consist of many.
+struct ZstdFrames<R: Read> {
+    state: Option<State<R>>,
+}
+
+enum State<R: Read> {
+    Between(R),
+    Inside(Box<StreamingDecoder<WithMagic<R>, FrameDecoder>>),
+}
+
+impl<R: Read> Read for ZstdFrames<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            match self.state.take() {
+                None => return Ok(0),
+                Some(State::Inside(mut decoder)) => {
+                    let n = decoder.read(buffer)?;
+                    if n > 0 {
+                        self.state = Some(State::Inside(decoder));
+                        return Ok(n);
+                    }
+                    self.state = Some(State::Between(decoder.into_inner().into_inner().1));
+                }
+                Some(State::Between(mut input)) => {
+                    let mut magic = [0; 4];
+                    match read_up_to(&mut input, &mut magic)? {
+                        0 => return Ok(0),
+                        4 => {}
+                        _ => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    }
+                    if u32::from_le_bytes(magic) & !0xf == ZSTD_SKIPPABLE {
+                        let mut length = [0; 4];
+                        input.read_exact(&mut length)?;
+                        let length = u64::from(u32::from_le_bytes(length));
+                        if io::copy(&mut input.by_ref().take(length), &mut io::sink())? < length {
+                            return Err(io::ErrorKind::UnexpectedEof.into());
+                        }
+                        self.state = Some(State::Between(input));
+                    } else {
+                        let decoder = StreamingDecoder::new(Cursor::new(magic).chain(input))
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                        self.state = Some(State::Inside(Box::new(decoder)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{Compression, write::GzEncoder};
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+    use std::io::Write;
+
+    fn decode(bytes: &[u8]) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        decoder(bytes)?.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn zstd(bytes: &[u8]) -> Vec<u8> {
+        compress_to_vec(bytes, CompressionLevel::Fastest)
+    }
+
+    #[test]
+    fn plain_input_passes_through_even_when_shorter_than_a_magic_number() {
+        for input in [&b""[..], b"a", b"abc", b"plain text"] {
+            assert_eq!(decode(input).unwrap(), input);
+        }
+    }
+
+    #[test]
+    fn joined_gzip_members_and_zstd_frames_are_read_to_the_end() {
+        assert_eq!(decode(&[gzip(b"one "), gzip(b"two")].concat()).unwrap(), b"one two");
+        let skippable = [&ZSTD_SKIPPABLE.to_le_bytes()[..], &3u32.to_le_bytes(), b"xyz"].concat();
+        let frames = [skippable.clone(), zstd(b"one "), skippable, zstd(b"two")].concat();
+        assert_eq!(decode(&frames).unwrap(), b"one two");
+    }
+
+    #[test]
+    fn cut_off_input_is_an_error() {
+        let text = b"some text that is long enough to matter".repeat(50);
+        for full in [gzip(&text), zstd(&text)] {
+            assert!(decode(&full[..full.len() / 2]).is_err());
+        }
+    }
+}
