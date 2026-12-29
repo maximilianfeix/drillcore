@@ -146,9 +146,12 @@ fn list_entries(mut layer: Tarball<Box<dyn Read + Send + '_>>, metadata: &Atomic
     while let Some(header) = layer.next_entry()? {
         let path = normalize(&String::from_utf8_lossy(&header.path));
         let link = String::from_utf8_lossy(&header.link);
-        // Each directory in the path costs memory later, even if the layer does not list it.
-        let nodes = 1 + path.matches('/').count();
-        let cost = (nodes * 128 + path.len() + link.len()) as u64;
+        // Each new directory in a path costs memory later, even if the layer does not list it.
+        let previous = entries.last().map_or("", |e: &Entry| &e.path);
+        let shared = path.bytes().zip(previous.bytes()).take_while(|(a, b)| a == b).count();
+        let new = path.bytes().skip(shared).chain(link.bytes());
+        let nodes = 2 + new.filter(|&b| b == b'/').count();
+        let cost = (nodes * 256 + path.len() + link.len()) as u64;
         ensure!(
             metadata.fetch_add(cost, Ordering::Relaxed) < MAX_METADATA,
             "the file lists of the image need too much memory"
