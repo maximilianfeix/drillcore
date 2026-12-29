@@ -57,7 +57,9 @@ pub fn extract(
                 }
             }
             (_, Some(content)) => wanted.entry(content).or_default().push((path, entry.mode)),
-            (Kind::Hardlink, None) => outcome.failed.push(anyhow!("/{path}: the link leads nowhere")),
+            (Kind::Hardlink, None) if !model.is_whiteout(version) => {
+                outcome.failed.push(anyhow!("/{path}: the link leads nowhere"))
+            }
             _ => outcome.skipped += 1,
         }
     }
