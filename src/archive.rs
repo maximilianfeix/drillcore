@@ -1,24 +1,31 @@
 //! Opens `docker save` archives, OCI archives and OCI layout directories.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fmt,
-    fs::File,
+    fs::{self, File},
     io::{self, BufReader, Read, Seek, SeekFrom},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::decode;
+use crate::{decode, tarball::Tarball};
 
 /// Manifests and configs are small. The limit keeps a hostile archive from filling memory.
 const MAX_JSON: u64 = 16 << 20;
 const MAX_INDEX_DEPTH: usize = 4;
-/// Above this the archive is treated as hostile. The largest images have a few million files.
-const MAX_ENTRIES: usize = 20_000_000;
+/// Index entries that are followed. They can point to each other's data and so multiply the work.
+const MAX_DESCRIPTORS: usize = 1000;
+/// Docker allows 127.
+const MAX_LAYERS: usize = 1000;
+/// Rough memory for the file lists of all layers, enough for several million files.
+const MAX_METADATA: u64 = 4 << 30;
+/// Real archives shrink to a half or a third when compressed.
+const MAX_EXPANSION: u64 = 200;
 
 /// Which image to read when an archive holds more than one.
 #[derive(Debug, Default, Clone)]
@@ -67,23 +74,32 @@ pub struct Entry {
     pub uid: u64,
     pub gid: u64,
     pub mtime: u64,
+    /// Target as written for a symbolic link, path in the image for a hard link
     pub link: Option<Box<str>>,
 }
 
 impl Image {
-    /// Calls `read` with the content of one entry of a layer.
-    pub fn read_entry<T>(
+    /// Reads the layer once and calls `read` with the index and the content of each wanted entry.
+    pub fn read_entries(
         &self,
         layer: usize,
-        entry: usize,
-        read: impl FnOnce(&mut dyn Read) -> io::Result<T>,
-    ) -> Result<T> {
-        let found: Result<T> = (|| {
-            let mut tar = tar::Archive::new(self.source.layer(&self.layers[layer].blob)?);
-            let mut entry = tar.entries()?.nth(entry).context("the entry is missing")??;
-            Ok(read(&mut entry)?)
-        })();
-        found.with_context(|| format!("cannot read from layer {}", layer + 1))
+        wanted: &BTreeSet<usize>,
+        mut read: impl FnMut(usize, &mut dyn Read) -> Result<()>,
+    ) -> Result<()> {
+        let Some(&last) = wanted.last() else { return Ok(()) };
+        (|| {
+            let blob = &self.layers.get(layer).context("there is no such layer")?.blob;
+            let mut tarball = Tarball::new(self.source.layer(blob)?);
+            for index in 0..=last {
+                let header = tarball.next_entry()?.context("an entry is missing")?;
+                if wanted.contains(&index) {
+                    ensure!(!header.sparse, "reading sparse files is not supported");
+                    read(index, &mut tarball.content())?;
+                }
+            }
+            Ok(())
+        })()
+        .with_context(|| format!("cannot read from layer {}", layer + 1))
     }
 }
 
@@ -91,59 +107,85 @@ impl Image {
 pub fn open(path: &Path, selection: &Selection) -> Result<Image> {
     let source = Source::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let chosen = choose(source.candidates()?, selection)?;
-    let commands = chosen.config.layer_commands(chosen.layers.len());
+    ensure!(chosen.layers.len() <= MAX_LAYERS, "the image has more than {MAX_LAYERS} layers");
+    let commands = source.json::<Config>(&chosen.config)?.layer_commands(chosen.layers.len());
+    let metadata = AtomicU64::new(0);
     let layers = chosen
         .layers
         .into_par_iter()
         .zip(commands)
         .enumerate()
-        .map(|(i, (blob, command))| {
-            let entries = source
-                .layer(&blob)
-                .and_then(read_entries)
-                .with_context(|| format!("cannot read layer {} ({blob})", i + 1))?;
-            Ok(Layer { command, stored_size: source.size(&blob)?, entries, blob })
+        .map(|(i, ((blob, expected), command))| {
+            let read = || {
+                let stored_size = source.size(&blob)?;
+                ensure!(
+                    expected.is_none_or(|size| size == stored_size),
+                    "it has {stored_size} bytes instead of {}",
+                    expected.unwrap_or_default()
+                );
+                Ok((stored_size, list_entries(Tarball::new(source.layer(&blob)?), &metadata)?))
+            };
+            let (stored_size, entries) =
+                read().with_context(|| format!("cannot read layer {} ({blob})", i + 1))?;
+            Ok(Layer { command, stored_size, entries, blob })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(Image { name: chosen.name, platform: chosen.platform, layers, source })
+    Ok(Image { name: chosen.names.into_iter().next(), platform: chosen.platform, layers, source })
 }
 
-fn read_entries(layer: Box<dyn Read + Send + '_>) -> Result<Vec<Entry>> {
+fn list_entries(mut layer: Tarball<Box<dyn Read + Send + '_>>, metadata: &AtomicU64) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
-    for entry in tar::Archive::new(layer).entries()? {
-        let entry = entry?;
-        let header = entry.header();
-        let kind = match header.entry_type() {
-            tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => Kind::File,
-            tar::EntryType::Directory => Kind::Dir,
-            tar::EntryType::Symlink => Kind::Symlink,
-            tar::EntryType::Link => Kind::Hardlink,
-            _ => Kind::Other,
-        };
-        ensure!(entries.len() < MAX_ENTRIES, "more than {MAX_ENTRIES} entries");
+    while let Some(header) = layer.next_entry()? {
+        let path = normalize(&String::from_utf8_lossy(&header.path));
+        let link = String::from_utf8_lossy(&header.link);
+        // Each directory in the path costs memory later, even if the layer does not list it.
+        let nodes = 1 + path.matches('/').count();
+        let cost = (nodes * 128 + path.len() + link.len()) as u64;
+        ensure!(
+            metadata.fetch_add(cost, Ordering::Relaxed) < MAX_METADATA,
+            "the file lists of the image need too much memory"
+        );
         entries.push(Entry {
-            path: normalize(&String::from_utf8_lossy(&entry.path_bytes())).into(),
-            kind,
-            size: if kind == Kind::File { entry.size() } else { 0 },
-            mode: header.mode().unwrap_or(0) & 0o7777,
-            uid: header.uid().unwrap_or(0),
-            gid: header.gid().unwrap_or(0),
-            mtime: header.mtime().unwrap_or(0),
-            link: entry.link_name_bytes().map(|l| String::from_utf8_lossy(&l).into()),
+            path: path.into(),
+            kind: header.kind,
+            size: if header.kind == Kind::File { header.size } else { 0 },
+            mode: header.mode,
+            uid: header.uid,
+            gid: header.gid,
+            mtime: header.mtime,
+            link: match header.kind {
+                Kind::Hardlink => Some(normalize(&link).into()),
+                Kind::Symlink => Some(link.into()),
+                _ => None,
+            },
         });
     }
+    layer.finish()?;
     Ok(entries)
 }
 
-/// `./usr//bin/` and `/usr/bin` both become `usr/bin`.
+/// The path from the root of the image, without a leading slash. `./usr//lib/../bin/` becomes `usr/bin`.
+/// Paths cannot lead out of the root.
 pub fn normalize(path: &str) -> String {
-    let parts: Vec<_> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
     parts.join("/")
 }
 
 #[derive(Debug)]
 enum Source {
-    Tar { file: PathBuf, blobs: HashMap<String, Blob>, _unpacked: Option<tempfile::TempPath> },
+    Tar {
+        file: PathBuf,
+        blobs: HashMap<String, Blob>,
+        _unpacked: Option<tempfile::TempPath>,
+    },
+    /// The path has no links in it.
     Dir(PathBuf),
 }
 
@@ -156,16 +198,21 @@ struct Blob {
 impl Source {
     fn open(path: &Path) -> Result<Self> {
         if path.is_dir() {
-            return Ok(Self::Dir(path.to_owned()));
+            return Ok(Self::Dir(path.canonicalize()?));
         }
         let mut magic = Vec::new();
         File::open(path)?.take(4).read_to_end(&mut magic)?;
         if !decode::is_compressed(&magic) {
             return Self::index_tar(path.to_owned(), None);
         }
+        let compressed = || io::Result::Ok(BufReader::new(File::open(path)?));
+        // Most wrong files are noticed here, before anything is written.
+        Tarball::new(decode::decoder(compressed()?)?).next_entry().context("not a tar archive")?;
         // Blobs are read by offset and in parallel, which needs an uncompressed file.
         let mut plain = tempfile::NamedTempFile::with_prefix("drillcore-")?;
-        io::copy(&mut decode::decoder(BufReader::new(File::open(path)?))?, &mut plain)?;
+        let limit = fs::metadata(path)?.len().saturating_mul(MAX_EXPANSION).max(1 << 20);
+        let written = io::copy(&mut decode::decoder(compressed()?)?.take(limit), &mut plain)?;
+        ensure!(written < limit, "the archive expands to more than {MAX_EXPANSION} times its size");
         let unpacked = plain.into_temp_path();
         Self::index_tar(unpacked.to_path_buf(), Some(unpacked))
     }
@@ -174,24 +221,33 @@ impl Source {
         let file = File::open(&path)?;
         let length = file.metadata()?.len();
         let (mut blobs, mut links) = (HashMap::new(), Vec::new());
-        for entry in tar::Archive::new(file).entries_with_seek().context("not a tar archive")? {
-            let entry = entry.context("not a complete tar archive")?;
-            let name = normalize(&String::from_utf8_lossy(&entry.path_bytes()));
-            if let Some(target) = entry.link_name_bytes() {
-                let target = String::from_utf8_lossy(&target).into_owned();
-                links.push((name, target, entry.header().entry_type()));
-                continue;
-            }
-            let blob = Blob { offset: entry.raw_file_position(), size: entry.size() };
-            ensure!(
-                blob.offset.checked_add(blob.size).is_some_and(|end| end <= length),
-                "the archive is cut off inside {name}"
-            );
-            blobs.insert(name, blob);
+        let mut tarball = Tarball::new(BufReader::new(file));
+        let mut first = true;
+        while let Some(header) = tarball
+            .next_entry()
+            .with_context(|| if first { "not a tar archive" } else { "the archive is damaged" })?
+        {
+            first = false;
+            let name = normalize(&String::from_utf8_lossy(&header.path));
+            let link = String::from_utf8_lossy(&header.link);
+            let target = match header.kind {
+                Kind::Hardlink => normalize(&link),
+                // Older Docker versions store a repeated layer as a link to the first copy.
+                Kind::Symlink => normalize(&format!("{name}/../{link}")),
+                Kind::File if !header.sparse => {
+                    let blob = Blob { offset: header.offset, size: header.stored };
+                    ensure!(
+                        blob.offset.checked_add(blob.size).is_some_and(|end| end <= length),
+                        "the archive is cut off inside {name}"
+                    );
+                    blobs.insert(name, blob);
+                    continue;
+                }
+                _ => continue,
+            };
+            links.push((name, target));
         }
-        // Older Docker versions store a repeated layer as a link to the first copy.
-        for (name, target, kind) in links {
-            let target = if kind.is_symlink() { resolve(&name, &target) } else { normalize(&target) };
+        for (name, target) in links {
             if let Some(&blob) = blobs.get(&target) {
                 blobs.insert(name, blob);
             }
@@ -202,12 +258,10 @@ impl Source {
     fn blob(&self, name: &str) -> Result<BufReader<io::Take<File>>> {
         let (file, size) = match self {
             Self::Dir(root) => {
-                let relative = Path::new(name);
-                ensure!(
-                    relative.components().all(|c| matches!(c, Component::Normal(_))),
-                    "invalid blob name {name:?}"
-                );
-                let file = File::open(root.join(relative)).with_context(|| format!("{name} is missing"))?;
+                // Names and links in the layout must not lead to other files of the user.
+                let path = root.join(name).canonicalize().with_context(|| format!("{name} is missing"))?;
+                ensure!(path.starts_with(root) && path.is_file(), "{name} is not a file in the layout");
+                let file = File::open(path)?;
                 let size = file.metadata()?.len();
                 (file, size)
             }
@@ -245,17 +299,17 @@ impl Source {
     fn candidates(&self) -> Result<Vec<Candidate>> {
         let mut found = Vec::new();
         if self.has("index.json") {
-            let index: Index = self.json("index.json")?;
-            self.walk(index, None, 0, &mut found)?;
+            self.walk(self.json("index.json")?, None, 0, &mut 0, &mut found)?;
         }
         if found.is_empty() && self.has("manifest.json") {
             for image in self.json::<Vec<DockerManifest>>("manifest.json")? {
-                let config: Config = self.json(&normalize(&image.config))?;
+                let config = normalize(&image.config);
                 found.push(Candidate {
-                    name: image.repo_tags.unwrap_or_default().into_iter().next(),
-                    platform: config.platform(),
-                    layers: image.layers.iter().map(|l| normalize(l)).collect(),
+                    names: image.repo_tags.unwrap_or_default(),
+                    platform: self.json::<Config>(&config)?.platform(),
+                    layers: image.layers.iter().map(|l| (normalize(l), None)).collect(),
                     config,
+                    manifest: String::new(),
                 });
             }
         }
@@ -263,9 +317,18 @@ impl Source {
         Ok(found)
     }
 
-    fn walk(&self, index: Index, name: Option<&str>, depth: usize, found: &mut Vec<Candidate>) -> Result<()> {
+    fn walk(
+        &self,
+        index: Index,
+        name: Option<&str>,
+        depth: usize,
+        visited: &mut usize,
+        found: &mut Vec<Candidate>,
+    ) -> Result<()> {
         ensure!(depth < MAX_INDEX_DEPTH, "image indexes are nested too deeply");
         for descriptor in index.manifests {
+            *visited += 1;
+            ensure!(*visited <= MAX_DESCRIPTORS, "the archive lists more than {MAX_DESCRIPTORS} images");
             let blob = blob_path(&descriptor.digest)?;
             let attestation = descriptor.annotations.contains_key("vnd.docker.reference.type");
             // Engines list every platform but export only those they have.
@@ -276,19 +339,22 @@ impl Source {
                 .iter()
                 .find_map(|key| descriptor.annotations.get(*key));
             let name = own_name.map(String::as_str).or(name);
+            // An image with several tags is listed once for each.
+            if let Some(known) = found.iter_mut().find(|c| c.manifest == blob) {
+                known.names.extend(name.map(|n| short(n).to_owned()));
+                continue;
+            }
             match self.json::<IndexOrManifest>(&blob)? {
-                IndexOrManifest::Index(inner) => self.walk(inner, name, depth + 1, found)?,
+                IndexOrManifest::Index(inner) => self.walk(inner, name, depth + 1, visited, found)?,
                 IndexOrManifest::Manifest(manifest) => {
-                    let config: Config = self.json(&blob_path(&manifest.config.digest)?)?;
+                    let config = blob_path(&manifest.config.digest)?;
+                    let layers = manifest.layers.iter().map(|l| Ok((blob_path(&l.digest)?, l.size)));
                     found.push(Candidate {
-                        name: name.map(|n| n.strip_prefix("docker.io/library/").unwrap_or(n).to_owned()),
-                        platform: config.platform(),
-                        layers: manifest
-                            .layers
-                            .iter()
-                            .map(|l| blob_path(&l.digest))
-                            .collect::<Result<_>>()?,
+                        names: name.map(|n| short(n).to_owned()).into_iter().collect(),
+                        platform: self.json::<Config>(&config)?.platform(),
+                        layers: layers.collect::<Result<_>>()?,
                         config,
+                        manifest: blob,
                     });
                 }
             }
@@ -297,18 +363,10 @@ impl Source {
     }
 }
 
-/// Resolves a symlink target relative to the directory of `name`.
-fn resolve(name: &str, target: &str) -> String {
-    let mut parts: Vec<&str> = name.split('/').collect();
-    parts.pop();
-    for part in target.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => drop(parts.pop()),
-            _ => parts.push(part),
-        }
-    }
-    parts.join("/")
+/// The name as Docker shows it, without the default registry.
+fn short(name: &str) -> &str {
+    let name = name.strip_prefix("docker.io/").unwrap_or(name);
+    name.strip_prefix("library/").unwrap_or(name)
 }
 
 fn blob_path(digest: &str) -> Result<String> {
@@ -325,15 +383,20 @@ fn blob_path(digest: &str) -> Result<String> {
 }
 
 struct Candidate {
-    name: Option<String>,
+    names: Vec<String>,
     platform: String,
-    layers: Vec<String>,
-    config: Config,
+    /// Path and expected size
+    layers: Vec<(String, Option<u64>)>,
+    /// Path of the config
+    config: String,
+    /// Path of the manifest, or empty if the archive has the older layout
+    manifest: String,
 }
 
 impl fmt::Display for Candidate {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{} ({})", self.name.as_deref().unwrap_or("unnamed"), self.platform)
+        let names = if self.names.is_empty() { "unnamed" } else { &self.names.join(", ") };
+        write!(f, "{names} ({})", self.platform)
     }
 }
 
@@ -343,7 +406,10 @@ fn choose(mut candidates: Vec<Candidate>, selection: &Selection) -> Result<Candi
     let matches =
         |c: &Candidate, wanted: &str| c.platform == wanted || c.platform.starts_with(&format!("{wanted}/"));
     if let Some(name) = &selection.name {
-        candidates.retain(|c| c.name.as_ref() == Some(name));
+        candidates.retain_mut(|c| {
+            c.names.retain(|n| short(n) == short(name));
+            !c.names.is_empty()
+        });
     }
     if let Some(platform) = &selection.platform {
         candidates.retain(|c| matches(c, platform));
@@ -389,6 +455,7 @@ struct Manifest {
 #[derive(Deserialize)]
 struct Descriptor {
     digest: String,
+    size: Option<u64>,
     #[serde(default)]
     annotations: HashMap<String, String>,
 }
@@ -480,8 +547,9 @@ mod tests {
     }
 
     #[test]
-    fn links_resolve_inside_the_archive() {
-        assert_eq!(resolve("abc/layer.tar", "../def/layer.tar"), "def/layer.tar");
-        assert_eq!(resolve("layer.tar", "../../x"), "x");
+    fn paths_stay_inside_the_image() {
+        for (raw, clean) in [("./usr//bin/", "usr/bin"), ("/a/../b", "b"), ("../../x", "x"), ("./", "")] {
+            assert_eq!(normalize(raw), clean);
+        }
     }
 }

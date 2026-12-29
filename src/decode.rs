@@ -2,7 +2,7 @@
 
 use std::io::{self, BufRead, Chain, Cursor, Read};
 
-use flate2::bufread::MultiGzDecoder;
+use flate2::bufread::GzDecoder;
 use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
 
 const GZIP: [u8; 2] = [0x1f, 0x8b];
@@ -17,11 +17,8 @@ pub fn decoder<'a, R: BufRead + Send + 'a>(mut input: R) -> io::Result<Box<dyn R
     let mut magic = [0; 4];
     let read = read_up_to(&mut input, &mut magic)?;
     let whole = Cursor::new(magic).take(read as u64).chain(input);
-    if magic[..2] == GZIP {
-        return Ok(Box::new(MultiGzDecoder::new(whole)));
-    }
-    if read == 4 && is_zstd(magic) {
-        return Ok(Box::new(ZstdFrames { state: Some(State::Between(whole)) }));
+    if is_compressed(&magic[..read]) {
+        return Ok(Box::new(Frames { state: Some(State::Between(whole)) }));
     }
     Ok(Box::new(whole))
 }
@@ -35,7 +32,8 @@ fn is_zstd(magic: [u8; 4]) -> bool {
     number == ZSTD || number & !0xf == ZSTD_SKIPPABLE
 }
 
-fn read_up_to(input: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+/// Fills the buffer unless the input ends before.
+pub fn read_up_to(input: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buffer.len() {
         match input.read(&mut buffer[filled..]) {
@@ -48,17 +46,50 @@ fn read_up_to(input: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-/// `StreamingDecoder` stops after one frame. Layers may consist of many.
-struct ZstdFrames<R: Read> {
+/// A layer can consist of many gzip members or zstd frames. Zero bytes may follow them as padding.
+struct Frames<R: BufRead> {
+    /// Nothing after the end or an error
     state: Option<State<R>>,
 }
 
-enum State<R: Read> {
+enum State<R: BufRead> {
     Between(R),
-    Inside(Box<StreamingDecoder<WithMagic<R>, FrameDecoder>>),
+    Gzip(Box<GzDecoder<WithMagic<R>>>),
+    Zstd(Box<StreamingDecoder<WithMagic<R>, FrameDecoder>>),
 }
 
-impl<R: Read> Read for ZstdFrames<R> {
+impl<R: BufRead> Frames<R> {
+    /// Reads the start of the next frame. Returns nothing at the end of the input.
+    fn start(mut input: R) -> io::Result<Option<State<R>>> {
+        let mut magic = [0; 4];
+        let read = read_up_to(&mut input, &mut magic)?;
+        if magic == [0; 4] {
+            return only_zeros(input).map(|()| None);
+        }
+        if read < 4 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if magic.starts_with(&GZIP) {
+            return Ok(Some(State::Gzip(Box::new(GzDecoder::new(Cursor::new(magic).chain(input))))));
+        }
+        if !is_zstd(magic) {
+            return Err(invalid("unknown data follows the compressed data"));
+        }
+        if u32::from_le_bytes(magic) == ZSTD {
+            let decoder = StreamingDecoder::new(Cursor::new(magic).chain(input));
+            return Ok(Some(State::Zstd(Box::new(decoder.map_err(|e| invalid(&e.to_string()))?))));
+        }
+        let mut length = [0; 4];
+        input.read_exact(&mut length)?;
+        let length = u64::from(u32::from_le_bytes(length));
+        if io::copy(&mut input.by_ref().take(length), &mut io::sink())? < length {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(Some(State::Between(input)))
+    }
+}
+
+impl<R: BufRead> Read for Frames<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
@@ -66,38 +97,51 @@ impl<R: Read> Read for ZstdFrames<R> {
         loop {
             match self.state.take() {
                 None => return Ok(0),
-                Some(State::Inside(mut decoder)) => {
+                Some(State::Between(input)) => self.state = Self::start(input)?,
+                Some(State::Gzip(mut decoder)) => {
                     let n = decoder.read(buffer)?;
                     if n > 0 {
-                        self.state = Some(State::Inside(decoder));
+                        self.state = Some(State::Gzip(decoder));
                         return Ok(n);
                     }
                     self.state = Some(State::Between(decoder.into_inner().into_inner().1));
                 }
-                Some(State::Between(mut input)) => {
-                    let mut magic = [0; 4];
-                    match read_up_to(&mut input, &mut magic)? {
-                        0 => return Ok(0),
-                        4 => {}
-                        _ => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Some(State::Zstd(mut decoder)) => {
+                    let n = decoder.read(buffer)?;
+                    if n > 0 {
+                        self.state = Some(State::Zstd(decoder));
+                        return Ok(n);
                     }
-                    if u32::from_le_bytes(magic) & !0xf == ZSTD_SKIPPABLE {
-                        let mut length = [0; 4];
-                        input.read_exact(&mut length)?;
-                        let length = u64::from(u32::from_le_bytes(length));
-                        if io::copy(&mut input.by_ref().take(length), &mut io::sink())? < length {
-                            return Err(io::ErrorKind::UnexpectedEof.into());
-                        }
-                        self.state = Some(State::Between(input));
-                    } else {
-                        let decoder = StreamingDecoder::new(Cursor::new(magic).chain(input))
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                        self.state = Some(State::Inside(Box::new(decoder)));
+                    // The decoder computes the checksum but leaves the comparison to its user.
+                    let frame = &decoder.decoder;
+                    if frame
+                        .get_checksum_from_data()
+                        .is_some_and(|sum| frame.get_calculated_checksum() != Some(sum))
+                    {
+                        return Err(invalid("the zstd checksum does not match"));
                     }
+                    self.state = Some(State::Between(decoder.into_inner().into_inner().1));
                 }
             }
         }
     }
+}
+
+fn only_zeros(mut input: impl BufRead) -> io::Result<()> {
+    loop {
+        let data = input.fill_buf()?;
+        if data.iter().any(|&b| b != 0) {
+            return Err(invalid("unknown data follows the compressed data"));
+        }
+        match data.len() {
+            0 => return Ok(()),
+            n => input.consume(n),
+        }
+    }
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 #[cfg(test)]
@@ -142,7 +186,30 @@ mod tests {
     fn cut_off_input_is_an_error() {
         let text = b"some text that is long enough to matter".repeat(50);
         for full in [gzip(&text), zstd(&text)] {
-            assert!(decode(&full[..full.len() / 2]).is_err());
+            for cut in [1, 4, 8, full.len() / 2] {
+                assert!(decode(&full[..full.len() - cut]).is_err(), "{cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_checksums_are_errors() {
+        for mut full in [gzip(b"some text"), zstd(b"some text")] {
+            // Both formats end with a checksum. The one of gzip is followed by the length.
+            let at = full.len() - if full.starts_with(&GZIP) { 8 } else { 4 };
+            full[at] ^= 1;
+            assert!(decode(&full).is_err());
+        }
+    }
+
+    #[test]
+    fn only_zeros_may_follow() {
+        for full in [gzip(b"text"), zstd(b"text")] {
+            for zeros in [1, 4, 600] {
+                assert_eq!(decode(&[full.clone(), vec![0; zeros]].concat()).unwrap(), b"text");
+            }
+            assert!(decode(&[&full[..], b"garbage"].concat()).is_err());
+            assert!(decode(&[&full[..], &[0; 9], b"garbage"].concat()).is_err());
         }
     }
 }

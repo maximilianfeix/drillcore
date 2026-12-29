@@ -4,3 +4,4 @@
 pub mod archive;
 mod decode;
 pub mod model;
+mod tarball;
