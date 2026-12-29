@@ -9,3 +9,5 @@ Accepted, 2026-12-29.
 - **Engines through their command line** (`docker save`). It follows the user's contexts, credentials and rootless setups
   without a client library. The price is one full export per live image.
 - **ratatui with crossterm** for the terminal interface, because it runs on Windows, macOS and Linux.
+- **An own tar reader** (`src/tarball.rs`). The `tar` crate reads names of any length into memory and trusts sizes on
+  entries that have no content, so an image could hide files from it. The crate stays in the tests, as a second opinion.

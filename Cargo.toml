@@ -11,6 +11,13 @@ categories = ["command-line-utilities", "development-tools"]
 include = ["src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE-*"]
 
 [dependencies]
+anyhow = "1.0.105"
+flate2 = { version = "1.2.0", default-features = false, features = ["zlib-rs"] }
+rayon = "1.12.0"
+ruzstd = "0.9.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -23,3 +30,7 @@ unwrap_used = "warn"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+[dev-dependencies]
+proptest = "1.12.0"
+tar = "0.4.47"
