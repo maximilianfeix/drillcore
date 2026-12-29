@@ -20,6 +20,11 @@ const MAX_JSON: u64 = 16 << 20;
 const MAX_INDEX_DEPTH: usize = 4;
 /// Manifests and indexes that are read. They can point to each other's data and so multiply the work.
 const MAX_MANIFESTS: usize = 1000;
+/// Entries in all indexes, including those for platforms that were not exported.
+const MAX_DESCRIPTORS: usize = 10_000;
+/// Size of all indexes, manifests and configs that are read to list the images.
+const MAX_TEXT: u64 = 64 << 20;
+const MAX_NAME: usize = 4096;
 /// Docker allows 127.
 const MAX_LAYERS: usize = 1000;
 /// Rough memory for the file lists of all layers, enough for several million files.
@@ -110,7 +115,8 @@ pub fn open(path: &Path, selection: &Selection) -> Result<Image> {
     let source = Source::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let chosen = choose(source.candidates()?, selection)?;
     ensure!(chosen.layers.len() <= MAX_LAYERS, "the image has more than {MAX_LAYERS} layers");
-    let commands = source.json::<Config>(&chosen.config)?.layer_commands(chosen.layers.len());
+    let commands =
+        source.json::<Config>(&chosen.config, &mut { MAX_JSON })?.layer_commands(chosen.layers.len());
     let metadata = AtomicU64::new(0);
     let layers = chosen
         .layers
@@ -287,9 +293,13 @@ impl Source {
         Ok(decode::decoder(self.blob(name)?)?)
     }
 
-    fn json<T: DeserializeOwned>(&self, name: &str) -> Result<T> {
+    /// Reads a JSON file and subtracts its size from `left`.
+    fn json<T: DeserializeOwned>(&self, name: &str, left: &mut u64) -> Result<T> {
+        let limit = MAX_JSON.min(*left);
         let mut text = Vec::new();
-        self.blob(name)?.take(MAX_JSON).read_to_end(&mut text)?;
+        self.blob(name)?.take(limit + 1).read_to_end(&mut text)?;
+        ensure!(text.len() as u64 <= limit, "{name} is too large");
+        *left -= text.len() as u64;
         serde_json::from_slice(&text).with_context(|| format!("{name} is not valid"))
     }
 
@@ -300,19 +310,26 @@ impl Source {
         }
     }
 
+    fn platform(&self, config: &str, left: &mut u64) -> Result<String> {
+        let platform = self.json::<Config>(config, left)?.platform();
+        ensure!(platform.len() <= MAX_NAME, "{config} has a platform that is too long");
+        Ok(platform)
+    }
+
     fn candidates(&self) -> Result<Vec<Candidate>> {
         let mut found = Vec::new();
+        let mut budget = Budget { descriptors: MAX_DESCRIPTORS, manifests: MAX_MANIFESTS, text: MAX_TEXT };
         if self.has("index.json") {
-            self.walk(self.json("index.json")?, None, 0, &mut 0, &mut found)?;
+            self.walk(self.json("index.json", &mut budget.text)?, None, 0, &mut budget, &mut found)?;
         }
         if found.is_empty() && self.has("manifest.json") {
-            let images: Vec<DockerManifest> = self.json("manifest.json")?;
+            let images: Vec<DockerManifest> = self.json("manifest.json", &mut budget.text)?;
             ensure!(images.len() <= MAX_MANIFESTS, "the archive has more than {MAX_MANIFESTS} images");
             let mut platforms = HashMap::new();
             for image in images {
                 let config = normalize(&image.config);
                 if !platforms.contains_key(&config) {
-                    platforms.insert(config.clone(), self.json::<Config>(&config)?.platform());
+                    platforms.insert(config.clone(), self.platform(&config, &mut budget.text)?);
                 }
                 found.push(Candidate {
                     names: image.repo_tags.unwrap_or_default(),
@@ -332,11 +349,13 @@ impl Source {
         index: Index,
         name: Option<&str>,
         depth: usize,
-        visited: &mut usize,
+        budget: &mut Budget,
         found: &mut Vec<Candidate>,
     ) -> Result<()> {
         ensure!(depth < MAX_INDEX_DEPTH, "image indexes are nested too deeply");
         for descriptor in index.manifests {
+            ensure!(budget.descriptors > 0, "the archive lists more than {MAX_DESCRIPTORS} images");
+            budget.descriptors -= 1;
             let blob = blob_path(&descriptor.digest)?;
             let attestation = descriptor.annotations.contains_key("vnd.docker.reference.type");
             // Engines list every platform but export only those they have.
@@ -346,22 +365,25 @@ impl Source {
             let own_name = ["io.containerd.image.name", "org.opencontainers.image.ref.name"]
                 .iter()
                 .find_map(|key| descriptor.annotations.get(*key));
-            let name = own_name.map(String::as_str).or(name);
+            let name = own_name.map(|n| short(n)).or(name);
+            ensure!(name.is_none_or(|n| n.len() <= MAX_NAME), "an image name is too long");
             // An image with several tags is listed once for each.
             if let Some(known) = found.iter_mut().find(|c| c.manifest == blob) {
-                known.names.extend(name.map(|n| short(n).to_owned()));
+                if let Some(name) = name.filter(|name| !known.names.iter().any(|n| n == name)) {
+                    known.names.push(name.to_owned());
+                }
                 continue;
             }
-            *visited += 1;
-            ensure!(*visited <= MAX_MANIFESTS, "the archive has more than {MAX_MANIFESTS} images");
-            match self.json::<IndexOrManifest>(&blob)? {
-                IndexOrManifest::Index(inner) => self.walk(inner, name, depth + 1, visited, found)?,
+            ensure!(budget.manifests > 0, "the archive has more than {MAX_MANIFESTS} images");
+            budget.manifests -= 1;
+            match self.json::<IndexOrManifest>(&blob, &mut budget.text)? {
+                IndexOrManifest::Index(inner) => self.walk(inner, name, depth + 1, budget, found)?,
                 IndexOrManifest::Manifest(manifest) => {
                     let config = blob_path(&manifest.config.digest)?;
                     let layers = manifest.layers.iter().map(|l| Ok((blob_path(&l.digest)?, l.size)));
                     found.push(Candidate {
-                        names: name.map(|n| short(n).to_owned()).into_iter().collect(),
-                        platform: self.json::<Config>(&config)?.platform(),
+                        names: name.map(str::to_owned).into_iter().collect(),
+                        platform: self.platform(&config, &mut budget.text)?,
                         layers: layers.collect::<Result<_>>()?,
                         config,
                         manifest: blob,
@@ -371,6 +393,13 @@ impl Source {
         }
         Ok(())
     }
+}
+
+/// What may still be read while the images are listed.
+struct Budget {
+    descriptors: usize,
+    manifests: usize,
+    text: u64,
 }
 
 /// Whether joining `name` to a directory gives a path in that directory.

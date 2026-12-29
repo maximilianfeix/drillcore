@@ -115,7 +115,7 @@ impl<R: Skip> Tarball<R> {
                         stored = size;
                     }
                     let sparse = flag == b'S' || is_pax_sparse(&pax);
-                    let sparse_name = text("GNU.sparse.name").filter(|_| sparse).cloned();
+                    let sparse_name = text("GNU.sparse.name").filter(|_| sparse && flag != b'S').cloned();
                     let path = sparse_name
                         .or(name)
                         .or_else(|| text("path").cloned())
@@ -423,7 +423,9 @@ mod tests {
             ("GNU.sparse.name", b"other"),
             ("GNU.sparse.realsize", b"999"),
         ]);
-        assert_eq!(list(&[sparse, file].concat()).unwrap(), [("other".into(), Kind::File, 999)]);
+        assert_eq!(list(&[sparse.clone(), file].concat()).unwrap(), [("other".into(), Kind::File, 999)]);
+        // The older format for sparse files does not use these attributes.
+        assert_eq!(names(&[sparse, member(b'S', "real", b"")].concat()), ["real"]);
     }
 
     #[test]
