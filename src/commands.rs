@@ -17,7 +17,7 @@ use serde::Serialize;
 
 use crate::{
     extract::{self, Outcome},
-    text::{command, mode, printable, printable_json, printable_line, size},
+    text::{command, count, mode, printable, printable_json, printable_line, size},
 };
 
 #[derive(Serialize)]
@@ -136,11 +136,11 @@ pub fn report(image: &Image, model: &Model, top: usize, json: bool) -> Result<()
     }
     writeln!(
         out,
-        "{} ({}): {} in {} layers, {} stored\n",
+        "{} ({}): {} in {}, {} stored\n",
         printable(report.image.unwrap_or("unnamed image")),
         printable(report.platform),
         size(report.total_bytes),
-        report.layers.len(),
+        count(report.layers.len(), "layer"),
         size(report.stored_bytes)
     )?;
     writeln!(out, "layer     stored       size     wasted  command")?;
@@ -150,9 +150,9 @@ pub fn report(image: &Image, model: &Model, top: usize, json: bool) -> Result<()
     }
     writeln!(
         out,
-        "\n{} wasted in {} files, efficiency {:.1} %",
+        "\n{} wasted in {}, efficiency {:.1} %",
         size(report.wasted_bytes),
-        report.wasted_files,
+        count(report.wasted_files, "file"),
         report.efficiency * 100.0
     )?;
     if !report.largest_wasted.is_empty() {
@@ -265,7 +265,7 @@ pub fn cat(image: &Image, model: &Model, path: &str, layer: Option<usize>) -> Re
     };
     let mut out = io::stdout().lock();
     let terminal = out.is_terminal();
-    image.read_entries(layer, &BTreeSet::from([index]), |_, content| {
+    image.read_entries(layer, &BTreeSet::from([index]), &AtomicBool::new(false), |_, content| {
         if !terminal {
             io::copy(content, &mut out)?;
             return Ok(out.flush()?);

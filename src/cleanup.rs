@@ -1,7 +1,7 @@
 //! What has to be undone when the program ends early, for example with Ctrl-C.
 //!
-//! Exports and unpacked archives are not listed here. They are files without a name, which the system
-//! removes when the program ends for any reason.
+//! Exports and unpacked archives are not listed here. They are temporary files, which the system removes
+//! when the program ends for any reason.
 
 use std::{
     fs,

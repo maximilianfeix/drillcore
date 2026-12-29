@@ -68,9 +68,7 @@ pub fn extract(
         let entries: BTreeSet<usize> =
             wanted.range((layer, 0)..=(layer, usize::MAX)).map(|((_, entry), _)| *entry).collect();
         let mut missing: usize = entries.iter().map(|&entry| wanted[&(layer, entry)].len()).sum();
-        let read = image.read_entries(layer, &entries, |entry, content| {
-            let content = &mut Cancellable { content, cancel };
-            content.check()?;
+        let read = image.read_entries(layer, &entries, cancel, |entry, content| {
             let paths = &wanted[&(layer, entry)];
             missing -= paths.len();
             target.files(paths, &above, content, &mut outcome);
@@ -86,25 +84,6 @@ pub fn extract(
 
 fn relative<'a>(path: &'a str, above: &str) -> &'a str {
     path.strip_prefix(above).unwrap_or(path).trim_start_matches('/')
-}
-
-/// Stops in the middle of a file.
-pub struct Cancellable<'a> {
-    pub content: &'a mut dyn Read,
-    pub cancel: &'a AtomicBool,
-}
-
-impl Cancellable<'_> {
-    fn check(&self) -> io::Result<()> {
-        if self.cancel.load(Ordering::Relaxed) { Err(io::Error::other("cancelled")) } else { Ok(()) }
-    }
-}
-
-impl Read for Cancellable<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.check()?;
-        self.content.read(buffer)
-    }
 }
 
 struct Target<'a> {
@@ -183,7 +162,7 @@ impl<'a> Target<'a> {
         ensure!(!found.is_dir(), "{} is a directory", file.display());
         if !self.replace {
             self.existing += 1;
-            bail!("{} exists", file.display());
+            bail!("exists already");
         }
         let known = identity(&file).is_ok_and(|id| self.written.contains(&id));
         ensure!(!known, "this system uses the same name for two files of the image");

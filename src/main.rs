@@ -177,8 +177,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         let terminal = io::stdout().is_terminal() && io::stdin().is_terminal();
         ensure!(terminal, "the interface needs a terminal, use `drillcore report` in scripts");
         let image = open(source)?;
-        tui::run(&image, &model(&image)?)?;
-        return Ok(ExitCode::SUCCESS);
+        tui::run(&image, &model(&image)?)
     };
     match command {
         Command::Report { source, json, top, max_wasted, min_efficiency } => {
@@ -212,9 +211,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let layer = layer_index(&image, layer)?;
             let outcome = commands::extract(&image, &model(&image)?, &path, &output, layer, force)?;
             outcome.failed.iter().for_each(|error| complain(&format!("{error:#}")));
-            complain(&format!("{} files written to {}", outcome.files, output.display()));
+            complain(&format!("{} written to {}", text::count(outcome.files, "file"), output.display()));
             if outcome.skipped > 0 {
-                complain(&format!("{} links or special files skipped", outcome.skipped));
+                complain(&format!("{} without content skipped, such as links", outcome.skipped));
             }
             let hint = if outcome.existing > 0 { ", use --force to replace existing files" } else { "" };
             ensure!(outcome.failed.is_empty(), "the extraction is incomplete{hint}");

@@ -36,8 +36,8 @@ use ratatui::{
 use crate::{
     browser::{Browser, Row, View},
     cleanup::{self, unfinished},
-    extract::{self, Cancellable},
-    text::{command, mode, printable, printable_line, size},
+    extract,
+    text::{command, count, mode, printable, printable_line, size},
 };
 
 /// Larger files are cut. Nobody reads more than this in a terminal.
@@ -113,7 +113,8 @@ struct Report<'m> {
 }
 
 struct Running<'m> {
-    reads: bool,
+    /// The version that is being read, if the job is not an extraction
+    reads: Option<&'m Version>,
     result: Receiver<Done<'m>>,
     cancel: Arc<AtomicBool>,
 }
@@ -142,7 +143,8 @@ struct App<'m> {
     page: usize,
 }
 
-pub fn run(image: &Image, model: &Model) -> Result<()> {
+/// Shows the interface and ends the program afterwards.
+pub fn run(image: &Image, model: &Model) -> ! {
     let colors = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let mut app = App::new(image, model, colors);
     thread::scope(|scope| {
@@ -150,19 +152,28 @@ pub fn run(image: &Image, model: &Model) -> Result<()> {
         let result = ratatui::run(|terminal| -> Result<()> {
             // Not every terminal can do this.
             let _ = execute!(io::stdout(), EnableBracketedPaste);
+            let mut next = None;
             loop {
                 terminal.draw(|frame| app.draw(frame))?;
-                if app.running.is_some() && (app.poll()? || !event::poll(Duration::from_millis(50))?) {
+                if next.is_none()
+                    && app.running.is_some()
+                    && (app.poll()? || !event::poll(Duration::from_millis(50))?)
+                {
                     continue;
                 }
-                match event::read()? {
-                    // Windows also reports when a key is released.
-                    Event::Key(key) if key.kind != KeyEventKind::Release => {
-                        // On Windows pasted text arrives as keys. If more follows at once, this is a line
-                        // break in it and not somebody who wants to start.
+                match next.take().map_or_else(event::read, Ok)? {
+                    event if is_release(&event) => {}
+                    Event::Key(key) => {
+                        // On Windows pasted text arrives as keys. If more text follows at once, this is a
+                        // line break in it and not somebody who wants to start.
                         let typing = matches!(app.mode, Mode::Extract(_) | Mode::Filter);
-                        if key.code == KeyCode::Enter && typing && event::poll(Duration::ZERO)? {
-                            continue;
+                        if cfg!(windows) && key.code == KeyCode::Enter && typing {
+                            while next.is_none() && event::poll(Duration::ZERO)? {
+                                next = Some(event::read()?).filter(|event| !is_release(event));
+                            }
+                            if let Some(Event::Key(KeyEvent { code: KeyCode::Char(_), .. })) = next {
+                                continue;
+                            }
                         }
                         match app.key(key) {
                             Action::None => {}
@@ -180,21 +191,24 @@ pub fn run(image: &Image, model: &Model) -> Result<()> {
         });
         let _ = execute!(io::stdout(), DisableBracketedPaste);
         unfinished().screen = false;
-        // Do not wait for threads that are still busy.
-        if let Err(error) = &result {
-            crate::complain(&format!("error: {error:#}"));
-            cleanup::exit(2);
-        }
-        match &app.running {
-            None => {}
-            Some(Running { reads: true, .. }) => cleanup::exit(0),
-            Some(_) => {
-                crate::complain("the extraction was cancelled");
-                cleanup::exit(1);
+        // Threads can still be busy, even with work that was cancelled. This does not wait for them.
+        cleanup::exit(match (result, app.running) {
+            (Err(error), _) => {
+                crate::complain(&format!("error: {error:#}"));
+                2
             }
-        }
-        result
+            (_, Some(Running { reads: None, .. })) => {
+                crate::complain("the extraction was cancelled");
+                1
+            }
+            _ => 0,
+        })
     })
+}
+
+/// Windows also reports when a key is released.
+fn is_release(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if key.kind == KeyEventKind::Release)
 }
 
 /// Gives the terminal back when the program is asked to end.
@@ -217,17 +231,18 @@ impl<'m> Job<'m> {
                     Ok(outcome) => outcome,
                     Err(e) => return Done::Report(Report { text: format!("{e:#}"), replace: None }),
                 };
-                let mut text = format!("{} files written to {}", outcome.files, dest.display());
+                let mut text = format!("{} written to {}", count(outcome.files, "file"), dest.display());
                 if cancel.load(Ordering::Relaxed) {
                     return Done::Message(format!("Cancelled, {text}"));
                 }
                 if outcome.skipped > 0 {
-                    text += &format!(", {} links or special files skipped", outcome.skipped);
+                    text += &format!(", {} without content skipped, such as links", outcome.skipped);
                 }
                 if outcome.failed.is_empty() {
                     return Done::Message(text);
                 }
-                text += &format!("\n\nNot everything was written ({} problems):", outcome.failed.len());
+                text +=
+                    &format!("\n\nNot everything was written ({}):", count(outcome.failed.len(), "problem"));
                 for error in outcome.failed.iter().take(5) {
                     // A name must not add lines of its own.
                     text += &format!("\n{}", printable(&format!("{error:#}")));
@@ -250,8 +265,8 @@ fn preview(image: &Image, model: &Model, version: &Version, cancel: &AtomicBool)
     }
     let (layer, index) = model.content(version).context("this has no content")?;
     let mut data = Vec::new();
-    image.read_entries(layer, &[index].into(), |_, content| {
-        Cancellable { content, cancel }.take(MAX_PREVIEW + 1).read_to_end(&mut data)?;
+    image.read_entries(layer, &[index].into(), cancel, |_, content| {
+        content.take(MAX_PREVIEW + 1).read_to_end(&mut data)?;
         Ok(())
     })?;
     let cut = data.len() as u64 > MAX_PREVIEW;
@@ -298,10 +313,10 @@ impl<'m> App<'m> {
     }
 
     /// Prepares for the result of `job`.
-    fn attach(&mut self, job: &Job) -> (Sender<Done<'m>>, Arc<AtomicBool>) {
+    fn attach(&mut self, job: &Job<'m>) -> (Sender<Done<'m>>, Arc<AtomicBool>) {
         let (sender, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let reads = matches!(job, Job::Read { .. });
+        let reads = if let Job::Read { version, .. } = job { Some(*version) } else { None };
         self.running = Some(Running { reads, result, cancel: cancel.clone() });
         (sender, cancel)
     }
@@ -333,18 +348,32 @@ impl<'m> App<'m> {
 
     /// A file must not appear while the user does something else.
     fn cancel_read(&mut self) {
-        if let Some(running) = self.running.take_if(|running| running.reads) {
+        if let Some(running) = self.running.take_if(|running| running.reads.is_some()) {
             running.cancel.store(true, Ordering::Relaxed);
         }
     }
 
     fn start(&mut self, job: Job<'m>) -> Action<'m> {
+        // A key that is held down must not start the same read again and again.
+        if let (Job::Read { version, .. }, Some(running)) = (&job, &self.running)
+            && running.reads.is_some_and(|reads| std::ptr::eq(reads, *version))
+        {
+            return Action::None;
+        }
         self.cancel_read();
-        if self.running.is_some() {
-            self.message = "Wait for the extraction, or cancel it with Esc".into();
+        if self.is_extracting() {
             return Action::None;
         }
         Action::Start(job)
+    }
+
+    /// Says so if an extraction is running.
+    fn is_extracting(&mut self) -> bool {
+        let extracting = self.running.as_ref().is_some_and(|running| running.reads.is_none());
+        if extracting {
+            self.message = "Wait for the extraction, or cancel it with Esc".into();
+        }
+        extracting
     }
 
     /// Text that was pasted in one piece. Line breaks in it do not start anything.
@@ -368,13 +397,21 @@ impl<'m> App<'m> {
         let page = self.page.max(1);
         match &mut self.mode {
             Mode::Normal => {
-                self.message.clear();
-                if let Some(report) = self.report.take() {
-                    return match report.replace {
-                        Some(job) if key.code == KeyCode::Char('r') => self.start(job),
+                if self.report.is_some() {
+                    // Other keys were probably meant for the list, before the report appeared.
+                    return match key.code {
+                        KeyCode::Char('r') => match self.report.take_if(|report| report.replace.is_some()) {
+                            Some(Report { replace: Some(job), .. }) => self.start(job),
+                            _ => Action::None,
+                        },
+                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                            self.report = None;
+                            Action::None
+                        }
                         _ => Action::None,
                     };
                 }
+                self.message.clear();
                 return self.normal_key(key.code);
             }
             Mode::Filter => {
@@ -448,7 +485,9 @@ impl<'m> App<'m> {
             KeyCode::Char('s') => browser.toggle_sort(),
             KeyCode::Char('x') if browser.selected().is_some() => {
                 self.cancel_read();
-                self.mode = Mode::Extract(".".into());
+                if !self.is_extracting() {
+                    self.mode = Mode::Extract(".".into());
+                }
             }
             _ if self.focus == Focus::Layers => {
                 let last = browser.image.layers.len().saturating_sub(1);
@@ -707,10 +746,11 @@ impl<'m> App<'m> {
             Mode::Extract(dest) => {
                 let path = self.browser.selected().map(|n| self.browser.model.path(n)).unwrap_or_default();
                 // The end of what is typed has to stay visible.
-                let room = usize::from(area.width).saturating_sub(42);
+                let room = usize::from(area.width).saturating_sub(52);
                 let (path, dest) =
                     (tail(&printable(&path), room / 3), tail(&printable(dest), room - room / 3));
-                Line::raw(format!("Extract /{path} to directory: {dest}█  Enter  Esc cancel"))
+                let what = if self.browser.filter().is_empty() { "Extract" } else { "Extract matches in" };
+                Line::raw(format!("{what} /{path} to directory: {dest}█  Enter  Esc cancel"))
             }
             _ if self.running.as_ref().is_some_and(|r| r.cancel.load(Ordering::Relaxed)) => {
                 Line::styled("Cancelling…", self.color(Color::Yellow))
@@ -718,7 +758,7 @@ impl<'m> App<'m> {
             _ if !self.message.is_empty() => Line::styled(self.message.clone(), self.color(Color::Yellow)),
             Mode::Reader(_) => Line::raw("Arrows PgUp PgDn scroll  Esc back"),
             _ if self.running.is_some() => {
-                let reads = self.running.as_ref().is_some_and(|running| running.reads);
+                let reads = self.running.as_ref().is_some_and(|running| running.reads.is_some());
                 let what = if reads { "Reading…" } else { "Extracting…" };
                 Line::styled(format!("{what}  Esc cancel"), self.color(Color::Yellow))
             }
@@ -979,8 +1019,8 @@ mod tests {
             t.press(&[KeyCode::Backspace]);
             t.type_text(dest.path().to_str().unwrap());
             t.press(&[KeyCode::Enter]);
-            assert!(t.app.message.starts_with("1 files written"), "{}", t.app.message);
-            assert!(t.app.message.ends_with("1 links or special files skipped"), "{}", t.app.message);
+            assert!(t.app.message.starts_with("1 file written"), "{}", t.app.message);
+            assert!(t.app.message.ends_with("1 without content skipped, such as links"), "{}", t.app.message);
             assert_eq!(std::fs::read(dest.path().join("app/bin/tool")).unwrap(), [0, 1, 2]);
             t.type_text("?");
             t.shows(&["buried files"]);
@@ -989,9 +1029,12 @@ mod tests {
             t.type_text(dest.path().to_str().unwrap());
             t.press(&[KeyCode::Enter]);
             t.shows(&["0 files written", "exists", "r replace existing files"]);
+            // A key that was meant for the list does not close the report.
+            t.press(&[KeyCode::Down]);
+            t.shows(&["r replace existing files"]);
             std::fs::write(dest.path().join("app/bin/tool"), "old").unwrap();
             t.type_text("r");
-            assert!(t.app.message.starts_with("1 files written"), "{}", t.app.message);
+            assert!(t.app.message.starts_with("1 file written"), "{}", t.app.message);
             assert_eq!(std::fs::read(dest.path().join("app/bin/tool")).unwrap(), [0, 1, 2]);
         });
     }
@@ -1004,6 +1047,11 @@ mod tests {
             t.type_text("/motd");
             t.press(&[KeyCode::Enter, KeyCode::Enter]);
             t.shows(&["Reading…  Esc cancel"]);
+            // The same key again does not start another read.
+            let held = t.held.take();
+            t.press(&[KeyCode::Enter]);
+            assert!(t.held.is_none());
+            t.held = held;
             // Typing cancels the read.
             t.type_text("/");
             t.release();
@@ -1020,7 +1068,7 @@ mod tests {
             t.release();
             t.type_text("/");
             t.press(&[KeyCode::Enter]);
-            t.shows(&["1 files written"]);
+            t.shows(&["1 file written"]);
             t.press(&[KeyCode::Down]);
             assert_eq!(t.app.message, "");
         });
@@ -1036,6 +1084,8 @@ mod tests {
             t.type_text(dest.path().to_str().unwrap());
             t.press(&[KeyCode::Enter]);
             let held = t.held.take();
+            t.type_text("x");
+            assert!(matches!(t.app.mode, Mode::Normal));
             t.press(&[KeyCode::Down, KeyCode::Enter, KeyCode::Down, KeyCode::Enter]);
             assert!(t.app.message.contains("Wait for the extraction"), "{}", t.app.message);
             t.held = held;

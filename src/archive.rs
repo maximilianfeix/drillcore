@@ -8,7 +8,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -90,17 +90,20 @@ pub struct Entry {
 
 impl Image {
     /// Reads the layer once and calls `read` with the index and the content of each wanted entry.
-    /// Reading the content of a sparse file fails.
+    /// Reading the content of a sparse file fails, and everything fails once `cancel` is set.
     pub fn read_entries(
         &self,
         layer: usize,
         wanted: &BTreeSet<usize>,
+        cancel: &AtomicBool,
         mut read: impl FnMut(usize, &mut dyn Read) -> Result<()>,
     ) -> Result<()> {
         let Some(&last) = wanted.last() else { return Ok(()) };
         (|| {
             let blob = &self.layers.get(layer).context("there is no such layer")?.blob;
-            let mut tarball = Tarball::new(self.source.layer(blob)?);
+            let mut tarball =
+                Tarball::new(Box::new(Cancellable { source: self.source.layer(blob)?, cancel })
+                    as Box<dyn Read + Send>);
             for index in 0..=last {
                 let header = tarball.next_entry()?.context("an entry is missing")?;
                 if wanted.contains(&index) {
@@ -122,13 +125,13 @@ pub fn open(path: &Path, selection: &Selection) -> Result<Image> {
     let source = if path.is_dir() {
         path.canonicalize().map(Source::Dir).map_err(Into::into)
     } else {
-        Source::open(path)
+        SharedFile::open(path).map_err(Into::into).and_then(Source::archive)
     };
     load(source.with_context(|| format!("cannot open {}", path.display()))?, selection)
 }
 
 /// Like `open` for an archive that is open already.
-pub fn open_file(file: File, selection: &Selection) -> Result<Image> {
+pub fn open_file(file: SharedFile, selection: &Selection) -> Result<Image> {
     load(Source::archive(file)?, selection)
 }
 
@@ -212,7 +215,7 @@ pub fn normalize(path: &str) -> String {
 #[derive(Debug)]
 enum Source {
     Tar {
-        file: Arc<File>,
+        file: SharedFile,
         blobs: HashMap<String, Blob>,
     },
     /// The path has no links in it.
@@ -225,17 +228,64 @@ struct Blob {
     size: u64,
 }
 
-/// Part of a file. It has its own position, so several threads can read from one file.
+/// A file that several threads can read at the same time.
+#[derive(Debug)]
+pub struct SharedFile {
+    file: Arc<File>,
+    /// Windows lets only one thread at a time use an open file, so each one opens it again.
+    #[cfg(windows)]
+    path: PathBuf,
+}
+
+impl SharedFile {
+    fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            file: Arc::new(File::open(path)?),
+            #[cfg(windows)]
+            path: path.to_owned(),
+        })
+    }
+
+    /// An empty file that only the user can read. The system deletes it when the program ends, whatever
+    /// the reason.
+    #[cfg(unix)]
+    pub fn temporary() -> io::Result<Self> {
+        Ok(Self { file: Arc::new(tempfile::tempfile()?) })
+    }
+
+    #[cfg(windows)]
+    pub fn temporary() -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        let mut options = File::options();
+        options.read(true).write(true).create_new(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+        let file = tempfile::Builder::new().prefix("drillcore-").make(|path| options.open(path))?;
+        let (file, path) = file.into_parts();
+        Ok(Self { file: Arc::new(file), path: path.keep()? })
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    fn part(&self, offset: u64, left: u64) -> io::Result<Part> {
+        #[cfg(unix)]
+        let file = self.file.clone();
+        #[cfg(windows)]
+        let file = Arc::new(File::open(&self.path)?);
+        Ok(Part { file, offset, left })
+    }
+
+    fn whole(&self) -> io::Result<Part> {
+        self.part(0, self.file.metadata()?.len())
+    }
+}
+
+/// Part of a file with a position of its own.
 struct Part {
     file: Arc<File>,
     offset: u64,
     left: u64,
-}
-
-impl Part {
-    fn whole(file: &Arc<File>) -> io::Result<Self> {
-        Ok(Self { file: file.clone(), offset: 0, left: file.metadata()?.len() })
-    }
 }
 
 impl Read for Part {
@@ -263,6 +313,20 @@ impl Seek for Part {
     }
 }
 
+struct Cancellable<'a> {
+    source: Box<dyn Read + Send + 'a>,
+    cancel: &'a AtomicBool,
+}
+
+impl Read for Cancellable<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("cancelled"));
+        }
+        self.source.read(buffer)
+    }
+}
+
 struct Unsupported;
 
 impl Read for Unsupported {
@@ -272,33 +336,27 @@ impl Read for Unsupported {
 }
 
 impl Source {
-    fn open(path: &Path) -> Result<Self> {
-        Self::archive(File::open(path)?)
-    }
-
-    fn archive(file: File) -> Result<Self> {
-        let file = Arc::new(file);
+    fn archive(file: SharedFile) -> Result<Self> {
         let mut magic = Vec::new();
-        Part::whole(&file)?.take(4).read_to_end(&mut magic)?;
+        file.whole()?.take(4).read_to_end(&mut magic)?;
         if !decode::is_compressed(&magic) {
             return Self::index_tar(file);
         }
-        let decoded = || decode::decoder(BufReader::new(Part::whole(&file)?));
+        let decoded = || decode::decoder(BufReader::new(file.whole()?));
         // Most wrong files are noticed here, before anything is written.
         Tarball::new(decoded()?).next_entry().context("not a tar archive")?;
-        // Blobs are read by offset and in parallel, which needs an uncompressed file. This one has no
-        // name, so the system deletes it as soon as it is closed.
-        let mut plain = tempfile::tempfile()?;
-        let limit = expansion_limit(file.metadata()?.len());
-        let written = io::copy(&mut decoded()?.take(limit), &mut plain)?;
+        // Blobs are read by offset and in parallel, which needs an uncompressed file.
+        let plain = SharedFile::temporary()?;
+        let limit = expansion_limit(file.file().metadata()?.len());
+        let written = io::copy(&mut decoded()?.take(limit), &mut plain.file())?;
         ensure!(written < limit, "the archive expands to more than {MAX_EXPANSION} times its size");
-        Self::index_tar(Arc::new(plain))
+        Self::index_tar(plain)
     }
 
-    fn index_tar(file: Arc<File>) -> Result<Self> {
-        let length = file.metadata()?.len();
+    fn index_tar(file: SharedFile) -> Result<Self> {
+        let length = file.file().metadata()?.len();
         let (mut blobs, mut links) = (HashMap::new(), Vec::new());
-        let mut tarball = Tarball::new(BufReader::new(Part::whole(&file)?));
+        let mut tarball = Tarball::new(BufReader::new(file.whole()?));
         let mut first = true;
         while let Some(header) = tarball
             .next_entry()
@@ -340,11 +398,11 @@ impl Source {
                 ensure!(is_plain(name), "invalid name {name:?}");
                 let path = root.join(name).canonicalize().with_context(|| format!("{name} is missing"))?;
                 ensure!(path.starts_with(root) && path.is_file(), "{name} is not a file in the layout");
-                Part::whole(&Arc::new(File::open(path)?))?
+                SharedFile::open(&path)?.whole()?
             }
             Self::Tar { file, blobs } => {
                 let blob = blobs.get(name).with_context(|| format!("{name} is missing"))?;
-                Part { file: file.clone(), offset: blob.offset, left: blob.size }
+                file.part(blob.offset, blob.size)?
             }
         };
         Ok(BufReader::with_capacity(256 << 10, part))
