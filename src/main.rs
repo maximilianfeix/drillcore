@@ -2,16 +2,17 @@
 
 mod cleanup;
 mod commands;
+mod engine;
 mod extract;
 mod text;
 
 use std::{
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use drillcore::{
     archive::{self, Image, Selection},
@@ -28,8 +29,11 @@ struct Cli {
 
 #[derive(Args)]
 struct Source {
-    /// Archive from `docker save`, OCI archive or OCI layout directory
-    target: PathBuf,
+    /// Image name, archive from `docker save`, OCI archive or OCI layout directory
+    target: String,
+    /// Where to look for the image. By default the first one that is installed
+    #[arg(long)]
+    engine: Option<engine::Engine>,
     /// Image to use if the archive has several, for example nginx:latest
     #[arg(long, value_name = "NAME")]
     image: Option<String>,
@@ -130,7 +134,16 @@ fn complain(message: &str) {
 
 fn open(source: Source) -> Result<Image> {
     let selection = Selection { platform: source.platform, name: source.image };
-    archive::open(&source.target, &selection)
+    let target = &source.target;
+    let path = Path::new(target);
+    let named_like_file = engine::looks_like_file(target);
+    if source.engine.is_none() && (named_like_file || path.exists()) {
+        let hint = || format!("{target} is a local file, use --engine for an image of that name");
+        let image = archive::open(path, &selection);
+        return if named_like_file { image } else { image.with_context(hint) };
+    }
+    let export = engine::save(target, source.engine)?;
+    archive::open_file(export, &selection).with_context(|| format!("cannot use the export of {target}"))
 }
 
 fn model(image: &Image) -> Result<Model<'_>> {

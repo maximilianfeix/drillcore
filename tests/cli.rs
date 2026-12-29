@@ -186,6 +186,89 @@ fn wrong_input_is_reported() {
     run(&write(b"text"), "report", &[]).code(2).stderr(contains("cannot open").and(contains("tar archive")));
 }
 
+#[test]
+fn unknown_targets_are_explained() {
+    let command = |args: &[&str]| {
+        // Without a search path no engine is found.
+        let empty = tempdir().unwrap();
+        Command::cargo_bin("drillcore").unwrap().env("PATH", empty.path()).arg("report").args(args).assert()
+    };
+    // Windows also searches its own directory, and docker can be there.
+    if !cfg!(windows) {
+        command(&["nginx"]).code(2).stderr(contains("docker or podman or nerdctl is not installed"));
+    }
+    command(&["nginx", "--engine", "podman"]).code(2).stderr(contains("podman is not installed"));
+    command(&["missing.tar"]).code(2).stderr(contains("cannot open missing.tar"));
+    command(&["--", "-o"]).code(2).stderr(contains("not an image name"));
+    // An engine means an image, even if there is a file of that name.
+    command(&["src", "--engine", "nerdctl"]).code(2).stderr(contains("nerdctl is not installed"));
+    command(&["src"]).code(2).stderr(contains("src is a local file"));
+}
+
+/// A directory with a `docker` that is really a shell. `docker save NAME` runs the script `save` there.
+/// A script that tests write and start themselves can fail while other tests start programs.
+#[cfg(unix)]
+fn fake_docker(script: &str) -> (tempfile::TempDir, std::process::Command) {
+    let dir = tempdir().unwrap();
+    std::os::unix::fs::symlink("/bin/sh", dir.path().join("docker")).unwrap();
+    fs::write(dir.path().join("save"), script).unwrap();
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin!("drillcore"));
+    let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap());
+    command.env("PATH", path).current_dir(dir.path()).args(["report", "app"]);
+    (dir, command)
+}
+
+#[cfg(unix)]
+#[test]
+fn problems_of_the_engine_are_reported() {
+    let archive = docker_archive(&[tar(&[File("a", b"1")])]);
+    let run = |script: &str, archive: &[u8]| {
+        let (dir, command) = fake_docker(script);
+        fs::write(dir.path().join("image"), archive).unwrap();
+        Command::from_std(command).assert()
+    };
+    let save = "test \"$*\" = app:latest && cat image";
+    run(save, &archive).success().stdout(contains("1 B in 1 layers"));
+    run(save, &archive[..700]).code(2).stderr(contains("cannot use the export of app"));
+    run("cat image; printf 'f\\374r' >&2; exit 3", &archive)
+        .code(2)
+        .stderr(contains("docker cannot export").and(contains("f\u{fffd}r")));
+    run("exit 3", &archive).code(2).stderr(contains("exit status: 3"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_also_stops_the_engine() {
+    use std::{process, thread::sleep, time::Duration};
+    let (dir, mut command) = fake_docker("echo $$ > pid; exec sleep 60");
+    let mut child = command.spawn().unwrap();
+    let engine = (0..200)
+        .find_map(|_| {
+            sleep(Duration::from_millis(50));
+            fs::read_to_string(dir.path().join("pid")).ok().filter(|pid| pid.ends_with('\n'))
+        })
+        .unwrap();
+    let kill = |arguments: &str| {
+        process::Command::new("sh").args(["-c", &format!("kill {arguments}")]).status().unwrap().success()
+    };
+    assert!(kill(&child.id().to_string()));
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert!(!kill(&format!("-0 {}", engine.trim())));
+}
+
+/// Run with `cargo test -- --ignored`.
+#[test]
+#[ignore = "needs a running docker"]
+fn images_come_from_docker() {
+    let docker = |args: &[&str]| std::process::Command::new("docker").args(args).output().unwrap();
+    let root = write(&tar(&[File("hello", b"from docker")]));
+    assert!(docker(&["import", root.path().to_str().unwrap(), "drillcore-test:1"]).status.success());
+    let command = |args: &[&str]| Command::cargo_bin("drillcore").unwrap().args(args).assert();
+    command(&["cat", "drillcore-test:1", "/hello"]).success().stdout("from docker");
+    docker(&["rmi", "drillcore-test:1"]);
+    command(&["cat", "drillcore-test:1", "/hello"]).code(2).stderr(contains("docker cannot export"));
+}
+
 /// A signal that is ignored when the program starts, as with `nohup`, stays ignored.
 #[cfg(target_os = "linux")]
 #[test]

@@ -127,6 +127,11 @@ pub fn open(path: &Path, selection: &Selection) -> Result<Image> {
     load(source.with_context(|| format!("cannot open {}", path.display()))?, selection)
 }
 
+/// Like `open` for an archive that is open already.
+pub fn open_file(file: SharedFile, selection: &Selection) -> Result<Image> {
+    load(Source::archive(file)?, selection)
+}
+
 fn load(source: Source, selection: &Selection) -> Result<Image> {
     let chosen = choose(source.candidates()?, selection)?;
     ensure!(chosen.layers.len() <= MAX_LAYERS, "the image has more than {MAX_LAYERS} layers");
