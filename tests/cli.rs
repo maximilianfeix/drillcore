@@ -267,4 +267,29 @@ fn images_come_from_docker() {
     command(&["cat", "drillcore-test:1", "/hello"]).success().stdout("from docker");
     docker(&["rmi", "drillcore-test:1"]);
     command(&["cat", "drillcore-test:1", "/hello"]).code(2).stderr(contains("docker cannot export"));
+
+/// A signal that is ignored when the program starts, as with `nohup`, stays ignored.
+#[cfg(target_os = "linux")]
+#[test]
+fn nohup_works() {
+    use std::{io::Read, process};
+    // More than fits into a pipe, so the program is still running when the signal comes.
+    let image = write(&docker_archive(&[tar(&[File("big", &vec![b'x'; 1 << 20])])]));
+    for (prefix, whole) in [("trap '' HUP;", true), ("", false)] {
+        let program = assert_cmd::cargo::cargo_bin!("drillcore");
+        let script = format!("{prefix} exec {} cat {} big", program.display(), image.path().display());
+        let mut command = process::Command::new("sh");
+        let mut child = command.args(["-c", &script]).stdout(process::Stdio::piped()).spawn().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        output.read_exact(&mut [0]).unwrap();
+        let kill = format!("kill -HUP {}", child.id());
+        assert!(process::Command::new("sh").args(["-c", &kill]).status().unwrap().success());
+        if !whole {
+            assert_eq!(child.wait().unwrap().code(), Some(130));
+            continue;
+        }
+        let mut rest = Vec::new();
+        output.read_to_end(&mut rest).unwrap();
+        assert_eq!((rest.len(), child.wait().unwrap().code()), ((1 << 20) - 1, Some(0)));
+    }
 }

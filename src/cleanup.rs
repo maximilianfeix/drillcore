@@ -25,6 +25,28 @@ pub fn unfinished() -> MutexGuard<'static, Unfinished> {
 }
 
 /// Cleans up on Ctrl-C and when the system asks the program to end.
+#[cfg(unix)]
+pub fn install() {
+    use signal_hook::{
+        consts::{SIGHUP, SIGINT, SIGTERM},
+        iterator::Signals,
+    };
+    // Whoever started the program with `nohup` or in the background wants some signals to be ignored.
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let ignored = status.lines().find_map(|line| line.strip_prefix("SigIgn:"));
+    let ignored = ignored.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
+    let wanted = [SIGINT, SIGTERM, SIGHUP].into_iter().filter(|&signal| match ignored {
+        Some(mask) => mask >> (signal - 1) & 1 == 0,
+        // macOS does not tell. Without a handler `nohup` works.
+        None => signal != SIGHUP,
+    });
+    if let Ok(mut signals) = Signals::new(wanted) {
+        std::thread::spawn(move || signals.forever().next().map(|_| exit(130)));
+    }
+}
+
+/// Cleans up on Ctrl-C and when the system asks the program to end.
+#[cfg(not(unix))]
 pub fn install() {
     let _ = ctrlc::set_handler(|| exit(130));
 }

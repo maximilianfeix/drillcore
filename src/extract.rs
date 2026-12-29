@@ -5,7 +5,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    fs,
+    fs::{self, File, OpenOptions},
     io::{self, Read},
     path::{Path, PathBuf},
 };
@@ -15,7 +15,7 @@ use drillcore::{
     archive::{Image, Kind},
     model::{Model, Version},
 };
-use tempfile::{Builder, NamedTempFile};
+use tempfile::Builder;
 
 use crate::cleanup::unfinished;
 
@@ -86,7 +86,7 @@ struct Target<'a> {
     replace: bool,
     /// Directories below `dest` that exist and are not links.
     checked: HashSet<PathBuf>,
-    /// Files from this run. Some systems do not tell `README` from `readme`.
+    /// Files from this run, if files may be replaced. Some systems do not tell `README` from `readme`.
     written: HashSet<Identity>,
     existing: usize,
 }
@@ -105,14 +105,18 @@ impl<'a> Target<'a> {
         for (path, mode) in paths {
             let mut write = || {
                 let path = relative(path, above);
-                let file = self.prepare(path)?;
+                let (file, exists) = self.prepare(path)?;
                 if let Some(first) = &first {
-                    link(first, &file)?;
+                    link(first, &file, exists)
+                        .with_context(|| format!("cannot link {} to {}", file.display(), first.display()))?;
                 } else {
-                    let output = create(&file, *mode)?;
-                    copy(content.take().context("the content cannot be read again")?, output, &file)?;
+                    let content = content.take().context("the content cannot be read again")?;
+                    copy(content, &file, *mode, exists)
+                        .with_context(|| format!("cannot write {}", file.display()))?;
                 }
-                self.written.insert(identity(path, &fs::symlink_metadata(&file)?));
+                if self.replace {
+                    self.written.insert(identity(&file)?);
+                }
                 Ok(file)
             };
             match write() {
@@ -143,23 +147,21 @@ impl<'a> Target<'a> {
         Ok(dir)
     }
 
-    /// Creates the directory for a file and checks that the file may be written.
-    fn prepare(&mut self, path: &str) -> Result<PathBuf> {
+    /// Creates the directory for a file and checks that the file may be written. Also returns whether
+    /// it exists.
+    fn prepare(&mut self, path: &str) -> Result<(PathBuf, bool)> {
         let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
         check_name(name, cfg!(windows))?;
         let file = self.dir(above)?.join(name);
-        if let Ok(found) = fs::symlink_metadata(&file) {
-            ensure!(!found.is_dir(), "{} is a directory", file.display());
-            ensure!(
-                !self.written.contains(&identity(path, &found)),
-                "the names of two files differ only in upper and lower case"
-            );
-            if !self.replace {
-                self.existing += 1;
-                bail!("{} exists", file.display());
-            }
+        let Ok(found) = fs::symlink_metadata(&file) else { return Ok((file, false)) };
+        ensure!(!found.is_dir(), "{} is a directory", file.display());
+        if !self.replace {
+            self.existing += 1;
+            bail!("{} exists", file.display());
         }
-        Ok(file)
+        let known = identity(&file).is_ok_and(|id| self.written.contains(&id));
+        ensure!(!known, "this system uses the same name for two files of the image");
+        Ok((file, true))
     }
 }
 
@@ -167,52 +169,84 @@ impl<'a> Target<'a> {
 type Identity = (u64, u64);
 
 #[cfg(unix)]
-fn identity(_: &str, file: &fs::Metadata) -> Identity {
+fn identity(file: &Path) -> io::Result<Identity> {
     use std::os::unix::fs::MetadataExt;
-    (file.dev(), file.ino())
+    fs::symlink_metadata(file).map(|found| (found.dev(), found.ino()))
 }
 
+/// The full name, because `LONGNA~1.TXT` can be another name for a file.
 #[cfg(not(unix))]
 type Identity = String;
 
 #[cfg(not(unix))]
-fn identity(path: &str, _: &fs::Metadata) -> Identity {
-    path.to_lowercase()
+fn identity(file: &Path) -> io::Result<Identity> {
+    fs::canonicalize(file).map(|path| path.to_string_lossy().to_lowercase())
 }
 
-/// Starts a file under a temporary name. The real name appears when the content is complete.
-fn create(file: &Path, mode: u32) -> Result<NamedTempFile> {
-    let mut builder = Builder::new();
-    builder.prefix(".drillcore-");
+/// Never writes through a link or into an existing file.
+fn create(path: &Path, mode: u32) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    let builder = builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(mode & 0o777));
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode & 0o777);
     #[cfg(not(unix))]
     let _ = mode;
-    let mut unfinished = unfinished();
-    let output = builder
-        .tempfile_in(file.parent().unwrap_or(file))
-        .with_context(|| format!("cannot create {}", file.display()))?;
-    unfinished.file = Some(output.path().to_owned());
-    Ok(output)
+    options.open(path)
 }
 
-fn copy(content: &mut dyn Read, mut output: NamedTempFile, file: &Path) -> Result<()> {
+fn copy(content: &mut dyn Read, file: &Path, mode: u32, exists: bool) -> io::Result<()> {
+    // The lock keeps Ctrl-C from missing a file that was just created.
+    let mut unfinished = unfinished();
+    // The old file stays until the new one is complete.
+    let (mut output, temporary) = if exists {
+        let (output, path) = temporary(file, |path| create(path, mode))?.into_parts();
+        (output, Some(path))
+    } else {
+        (create(file, mode)?, None)
+    };
+    let path = temporary.as_deref().unwrap_or(file);
+    unfinished.file = Some(path.to_owned());
+    drop(unfinished);
     let copied = io::copy(content, &mut output);
-    let mut unfinished = unfinished();
+    drop(output);
+    let mut unfinished = crate::cleanup::unfinished();
     unfinished.file = None;
-    // An error deletes the temporary file.
-    copied
-        .and_then(|_| Ok(output.persist(file)?))
-        .with_context(|| format!("cannot write {}", file.display()))?;
-    Ok(())
+    let done = copied.and_then(|_| if exists { rename(path, file) } else { Ok(()) });
+    if done.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    done
 }
 
-fn link(first: &Path, file: &Path) -> Result<()> {
-    let dir = file.parent().unwrap_or(file);
-    let linked = Builder::new().prefix(".drillcore-").make_in(dir, |path| fs::hard_link(first, path));
-    linked
-        .and_then(|link| Ok(link.persist(file)?))
-        .with_context(|| format!("cannot link {} to {}", file.display(), first.display()))
+fn link(first: &Path, file: &Path, exists: bool) -> io::Result<()> {
+    if !exists {
+        return fs::hard_link(first, file);
+    }
+    let link = temporary(file, |path| fs::hard_link(first, path))?;
+    rename(link.path(), file)
+}
+
+/// Makes something next to `file`. It is deleted when the result is dropped, unless it was renamed.
+fn temporary<R>(
+    file: &Path,
+    make: impl FnMut(&Path) -> io::Result<R>,
+) -> io::Result<tempfile::NamedTempFile<R>> {
+    Builder::new().prefix(".drillcore-").make_in(file.parent().unwrap_or(file), make)
+}
+
+/// Replaces `file`. `tempfile` could do this too, but not with long paths on Windows.
+fn rename(new: &Path, file: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if let Ok(found) = fs::symlink_metadata(file) {
+        let mut permissions = found.permissions();
+        if permissions.readonly() && !found.is_symlink() {
+            // On Windows this is one attribute of the file, which would keep it from being replaced.
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            fs::set_permissions(file, permissions)?;
+        }
+    }
+    fs::rename(new, file)
 }
 
 /// Accepts names that stay inside their directory and mean a normal file on this system.
@@ -268,7 +302,7 @@ mod tests {
         assert_eq!(read(), "three");
         assert!(write(&mut target, &["d"], &b""[..]).is_err());
         assert!(write(&mut target, &["d/x/y"], &b""[..]).is_err());
-        assert!(write(&mut target, &["d/x"], &b""[..]).unwrap_err().contains("upper and lower case"));
+        assert!(write(&mut target, &["d/x"], &b""[..]).unwrap_err().contains("same name for two files"));
     }
 
     fn write(target: &mut Target, paths: &[&str], mut content: impl Read) -> Result<usize, String> {
@@ -307,6 +341,25 @@ mod tests {
             assert_eq!(write(&mut target, &["A"], &b"2"[..]), Ok(1));
         }
         assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn long_paths_and_read_only_files_are_no_problem() {
+        let dest = tempfile::tempdir().unwrap();
+        let long = format!("{}x", "node_modules_with_a_long_name/".repeat(12));
+        for text in ["1", "2"] {
+            let mut target = Target::new(dest.path(), true);
+            assert_eq!(write(&mut target, &[&long, "y"], text.as_bytes()), Ok(2));
+            for path in [&*long, "y"] {
+                let file = dest.path().join(path);
+                assert_eq!(fs::read_to_string(&file).unwrap(), text);
+                let mut permissions = fs::metadata(&file).unwrap().permissions();
+                permissions.set_readonly(true);
+                fs::set_permissions(&file, permissions).unwrap();
+            }
+        }
+        // Otherwise Windows could not delete the directory.
+        write(&mut Target::new(dest.path(), true), &[&long, "y"], &b""[..]).unwrap();
     }
 
     #[test]
