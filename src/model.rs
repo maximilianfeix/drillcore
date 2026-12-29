@@ -408,8 +408,15 @@ impl<'a> Model<'a> {
         })
     }
 
+    /// Whether this is a hard link to a file that the same layer deleted. It ships nothing.
+    pub fn is_whiteout(&self, version: &Version) -> bool {
+        self.entry(version).kind == Kind::Hardlink
+            && version.hidden == Some(Hidden { layer: version.layer, why: Why::Deleted })
+            && self.content(version).is_none()
+    }
+
     /// Layer and entry that hold the content of a file. For a hard link that is an earlier entry, unless
-    /// that was deleted before the link was made.
+    /// that was hidden before the link was made.
     pub fn content(&self, version: &Version) -> Option<(usize, usize)> {
         let mut at = (version.layer, version.entry);
         for _ in 0..MAX_LINKS {
@@ -678,7 +685,9 @@ mod tests {
         for gone in ["d/.wh.a", ".wh.d", "d/.wh..wh..opq"] {
             let (gone, link) = (vec![file(gone, 0)], vec![hardlink("b", "d/a")]);
             assert_eq!(model(&[base.clone(), [&gone[..], &link[..]].concat()]).wasted_bytes(), 9);
-            assert_eq!(model(&[base.clone(), gone, link]).wasted_bytes(), 9);
+            let later = [base.clone(), gone, link];
+            assert_eq!(model(&later).wasted_bytes(), 9);
+            assert!(paths(&later).contains(&"b".to_owned()));
         }
     }
 
@@ -792,18 +801,21 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Refused {
         Circle,
-        /// A hard link to something that is not in the same layer. Engines refuse it, drillcore does not.
-        Dangling,
+        /// Layer and entry of a hard link to something that is not in the same layer. Engines refuse it,
+        /// drillcore does not.
+        Dangling(usize, usize),
     }
 
+    /// Layer, entry, and the entry of the same layer with the content.
+    type Found = (usize, usize, usize);
+
     /// Straight from the rules, slow, and sharing no code with the model.
-    fn reference(layers: &[Vec<Entry>]) -> Result<BTreeMap<String, (usize, usize)>, Refused> {
-        let mut tree = BTreeMap::<String, (usize, usize)>::new();
+    fn reference(layers: &[Vec<Entry>]) -> Result<BTreeMap<String, Found>, Refused> {
+        let mut tree = BTreeMap::<String, Found>::new();
         let below = |path: &str, dir: &str| dir.is_empty() || path.starts_with(&format!("{dir}/"));
         for (l, layer) in layers.iter().enumerate() {
             let mut own = BTreeMap::<String, usize>::new();
             let mut gone = BTreeSet::<String>::new();
-            let mut dangling = false;
             let mut puts = Vec::new();
             for (e, entry) in layer.iter().enumerate() {
                 let path = resolve(&entry.path, &own, layer).ok_or(Refused::Circle)?;
@@ -814,13 +826,15 @@ mod tests {
                     let target =
                         resolve(entry.link.as_deref().unwrap(), &own, layer).ok_or(Refused::Circle)?;
                     let file = own.get(&target).copied().filter(|&e| layer[e].kind != Kind::Dir);
-                    dangling |= file.is_some() == gone.contains(&target) || path == target;
+                    if file.is_some() == gone.contains(&target) || path == target {
+                        return Err(Refused::Dangling(l, e));
+                    }
                     same = file;
                 }
                 own.retain(|other, &mut e| layer[e].kind == Kind::Dir || !below(&path, other));
                 gone.retain(|other| !below(&path, other));
                 if let Some(name) = name.strip_prefix(".wh.") {
-                    tree.retain(|other, &mut (l, e)| {
+                    tree.retain(|other, &mut (l, e, _)| {
                         layers[l][e].kind == Kind::Dir || !(below(dir, other) || dir == other)
                     });
                     let lost = if dir.is_empty() { name.to_owned() } else { format!("{dir}/{name}") };
@@ -841,21 +855,18 @@ mod tests {
                         own.remove(&path);
                         gone.insert(path.clone());
                     }
-                    puts.push((path, e, same.is_some()));
+                    puts.push((path, e, same));
                 }
             }
-            if dangling {
-                return Err(Refused::Dangling);
-            }
-            for (new, e, exists) in puts {
-                tree.retain(|path, &mut (l2, e2)| {
+            for (new, e, same) in puts {
+                tree.retain(|path, &mut (l2, e2, _)| {
                     let blocks_parent = below(&new, path) && layers[l2][e2].kind != Kind::Dir;
                     let lost_parent = below(path, &new) && layer[e].kind != Kind::Dir;
                     !blocks_parent && !lost_parent
                 });
                 tree.remove(&new);
-                if exists {
-                    tree.insert(new, (l, e));
+                if let Some(same) = same {
+                    tree.insert(new, (l, e, same));
                 }
             }
         }
@@ -894,22 +905,29 @@ mod tests {
         fn agrees_with_the_reference_after_every_layer(
             layers in prop::collection::vec(prop::collection::vec(any_entry(), 0..8), 1..5)
         ) {
-            let model = Model::new(layers.iter().map(Vec::as_slice));
-            let expected = reference(&layers);
-            if expected == Err(Refused::Dangling) {
-                return Ok(());
-            }
-            prop_assert_eq!(model.is_ok(), expected.is_ok());
-            let Ok(model) = model else { return Ok(()) };
-            for layer in 0..layers.len() {
-                prop_assert_eq!(Ok(visible(&model, layer)), reference(&layers[..=layer]));
-            }
-            let content = |&(layer, entry): &(usize, usize)| {
-                model.content(&Version { layer, entry, hidden: None })
+            let mut layers = layers;
+            let expected = loop {
+                match reference(&layers) {
+                    Err(Refused::Dangling(layer, entry)) => layers[layer].remove(entry),
+                    expected => break expected,
+                };
             };
-            let seen: BTreeSet<_> = visible(&model, layers.len() - 1).values().filter_map(content).collect();
-            let seen: u64 = seen.iter().map(|&(l, e)| layers[l][e].size).sum();
-            prop_assert_eq!(seen + model.wasted_bytes(), model.total_bytes());
+            let model = Model::new(layers.iter().map(Vec::as_slice));
+            prop_assert_eq!(model.is_ok(), expected.is_ok());
+            let (Ok(model), Ok(expected)) = (model, expected) else { return Ok(()) };
+            for layer in 0..layers.len() {
+                let expected = reference(&layers[..=layer]).unwrap();
+                let expected = expected.into_iter().map(|(path, (l, e, _))| (path, (l, e))).collect();
+                prop_assert_eq!(visible(&model, layer), expected);
+            }
+            let mut shown = BTreeSet::new();
+            for (path, (layer, entry, same)) in expected {
+                let content = (layers[layer][same].kind == Kind::File).then_some((layer, same));
+                prop_assert_eq!(model.content(&Version { layer, entry, hidden: None }), content, "{}", path);
+                shown.extend(content);
+            }
+            let shown: u64 = shown.iter().map(|&(l, e)| layers[l][e].size).sum();
+            prop_assert_eq!(shown + model.wasted_bytes(), model.total_bytes());
         }
     }
 }

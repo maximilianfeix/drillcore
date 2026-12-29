@@ -326,3 +326,17 @@ fn nohup_works() {
         assert_eq!((rest.len(), child.wait().unwrap().code()), ((1 << 20) - 1, Some(0)));
     }
 }
+
+#[test]
+fn a_hard_link_to_a_deleted_file_ships_nothing() {
+    let top = tar(&[File(".wh.a", b""), Hardlink("n", "a"), File("new", b"1")]);
+    let (image, dest) = (write(&docker_archive(&[tar(&[File("a", b"old")]), top])), tempdir().unwrap());
+    let missing = contains("/n is not visible in the final image").and(contains("--layer").not());
+    run(&image, "cat", &["/n"]).code(2).stderr(missing);
+    let link = contains("/n is a hard link to a file that layer 2 deleted");
+    run(&image, "cat", &["/n", "--layer", "2"]).code(2).stderr(link);
+    let output = dest.path().to_str().unwrap();
+    run(&image, "extract", &["/", "--layer", "2", "-o", output])
+        .success()
+        .stderr(contains("1 file written").and(contains("1 without content skipped")));
+}

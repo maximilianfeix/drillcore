@@ -261,6 +261,9 @@ pub fn cat(image: &Image, model: &Model, path: &str, layer: Option<usize>) -> Re
                 entry.link.as_deref().unwrap_or("nothing")
             )
         }
+        _ if model.is_whiteout(version) => {
+            bail!("/{} is a hard link to a file that layer {} deleted", model.path(node), version.layer + 1)
+        }
         _ => bail!("/{} has no content", model.path(node)),
     };
     let mut out = io::stdout().lock();
@@ -332,7 +335,9 @@ fn missing(model: &Model, node: usize, layer: Option<usize>) -> String {
         Some(layer) => format!("layer {} does not contain /{path}", layer + 1),
         None => format!("/{path} is not visible in the final image"),
     };
-    for file in model.nodes[node].versions.iter().map(|v| File::new(model, node, v)) {
+    for file in
+        model.nodes[node].versions.iter().filter(|v| !model.is_whiteout(v)).map(|v| File::new(model, node, v))
+    {
         message += &format!("; layer {} has it{}, use --layer {0}", file.layer, file.fate());
     }
     if model.nodes[node].versions.is_empty() {
