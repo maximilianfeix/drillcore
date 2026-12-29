@@ -42,6 +42,8 @@ jobs:
           name="drillcore-$version-$TARGET"
           mkdir -p "dist/$name"
           cp README.md CHANGELOG.md LICENSE-* "dist/$name/"
+          python=$(command -v python3 || command -v python)
+          "$python" .github/third-party.py "$TARGET" "dist/$name/third-party-licences"
           cd dist
           if [ "$RUNNER_OS" = Windows ]; then
             cp "../target/$TARGET/release/drillcore.exe" "$name/"

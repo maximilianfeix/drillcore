@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- The archives contain the licences of the libraries in the program
+  ([#27](https://github.com/maximilianfeix/drillcore/issues/27))
+
 ### Changed
 
 - The Linux files use the allocator mimalloc. They are faster, most of all with many files and threads, and need more
