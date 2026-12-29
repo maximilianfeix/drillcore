@@ -1,0 +1,9 @@
+name: Feature request
+description: Something is missing
+labels: [enhancement]
+body:
+  - type: textarea
+    attributes: { label: What are you trying to find out about an image }
+    validations: { required: true }
+  - type: textarea
+    attributes: { label: What you do today instead }

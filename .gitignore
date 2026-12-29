@@ -1,0 +1,5 @@
+/target
+*.tar
+*.tar.gz
+/fuzz/target
+/fuzz/corpus

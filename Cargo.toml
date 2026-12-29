@@ -1,0 +1,25 @@
+[package]
+name = "drillcore"
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.90"
+description = "Explore container images layer by layer, including the files a later layer deleted"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/maximilianfeix/drillcore"
+keywords = ["docker", "oci", "container", "image", "tui"]
+categories = ["command-line-utilities", "development-tools"]
+include = ["src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE-*"]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

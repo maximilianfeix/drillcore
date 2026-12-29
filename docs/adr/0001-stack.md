@@ -1,0 +1,11 @@
+# 1. Stack
+
+Accepted, 2026-12-29.
+
+- **One package with a library and a binary.** The code is small; more crates would add ceremony, not boundaries.
+- **Pure Rust decompression** (`zlib-rs` through `flate2`, `ruzstd`). No C compiler is needed on any system, and layers are
+  untrusted input. The price is slower zstd than the C library.
+- **Threads, not async.** The work is CPU-bound decompression, one task per layer. `rayon` fits; there is no network code.
+- **Engines through their command line** (`docker save`). It follows the user's contexts, credentials and rootless setups
+  without a client library. The price is one full export per live image.
+- **ratatui with crossterm** for the terminal interface, because it runs on Windows, macOS and Linux.

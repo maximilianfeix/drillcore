@@ -1,0 +1,15 @@
+name: Bug report
+description: Something is wrong
+labels: [bug]
+body:
+  - type: textarea
+    attributes: { label: What happened, description: Include the full error text. }
+    validations: { required: true }
+  - type: input
+    attributes: { label: Command, placeholder: drillcore ./image.tar }
+    validations: { required: true }
+  - type: input
+    attributes: { label: Version and system, placeholder: "drillcore 0.1.0, Windows 11, Docker 29" }
+    validations: { required: true }
+  - type: textarea
+    attributes: { label: Image, description: "A public image name helps most. Do not attach private images." }
