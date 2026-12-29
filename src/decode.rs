@@ -18,7 +18,7 @@ pub fn decoder<'a, R: BufRead + Send + 'a>(mut input: R) -> io::Result<Box<dyn R
     let read = read_up_to(&mut input, &mut magic)?;
     let whole = Cursor::new(magic).take(read as u64).chain(input);
     if is_compressed(&magic[..read]) {
-        return Ok(Box::new(Frames { state: Some(State::Between(whole)) }));
+        return Ok(Box::new(Frames { state: Some(State::Between(whole)), ended: false }));
     }
     Ok(Box::new(whole))
 }
@@ -48,8 +48,9 @@ pub fn read_up_to(input: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize>
 
 /// A layer can consist of many gzip members or zstd frames. Zero bytes may follow them as padding.
 struct Frames<R: BufRead> {
-    /// Nothing after the end or an error
     state: Option<State<R>>,
+    /// Without a state, tells the end from an earlier error.
+    ended: bool,
 }
 
 enum State<R: BufRead> {
@@ -96,8 +97,12 @@ impl<R: BufRead> Read for Frames<R> {
         }
         loop {
             match self.state.take() {
-                None => return Ok(0),
-                Some(State::Between(input)) => self.state = Self::start(input)?,
+                None if self.ended => return Ok(0),
+                None => return Err(invalid("reading failed before")),
+                Some(State::Between(input)) => {
+                    self.state = Self::start(input)?;
+                    self.ended = self.state.is_none();
+                }
                 Some(State::Gzip(mut decoder)) => {
                     let n = decoder.read(buffer)?;
                     if n > 0 {
