@@ -30,7 +30,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph, Wrap},
+    widgets::{Block, Clear, Paragraph},
 };
 
 use crate::{
@@ -235,10 +235,8 @@ impl<'m> Job<'m> {
                 if outcome.failed.len() > 5 {
                     text += "\n…";
                 }
-                let replace = (outcome.existing > 0).then(|| {
-                    text += &format!("\n\nPress r to replace the {} files that exist.", outcome.existing);
-                    Self::Extract { selected, base, dest, replace: true }
-                });
+                let again = Self::Extract { selected, base, dest, replace: true };
+                let replace = (outcome.existing > 0).then_some(again);
                 Done::Report(Report { text, replace })
             }
         }
@@ -736,16 +734,34 @@ impl<'m> App<'m> {
 
     fn draw_report(&self, frame: &mut Frame, area: Rect, report: &Report) {
         let width = area.width.saturating_sub(4).min(76);
-        // Lines are wrapped at the width inside the border.
-        let inner = usize::from(width.saturating_sub(2).max(1));
-        let height: usize = report.text.lines().map(|line| line.chars().count() / inner + 1).sum();
-        let height = u16::try_from(height + 2).unwrap_or(u16::MAX);
-        let popup = area.centered(Constraint::Length(width), Constraint::Length(height.min(area.height)));
-        let block = self.panel(vec![Span::raw("Extraction ")], true);
+        let lines = wrap(&report.text, width.saturating_sub(2).into());
+        let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX).min(area.height);
+        let popup = area.centered(Constraint::Length(width), Constraint::Length(height));
+        // In the border it is visible even if the text does not fit.
+        let keys =
+            if report.replace.is_some() { " r replace existing files  Esc close " } else { " Esc close " };
+        let block = self.panel(vec![Span::raw("Extraction ")], true).title_bottom(keys);
         frame.render_widget(Clear, popup);
-        let text = Paragraph::new(report.text.as_str()).wrap(Wrap { trim: false }).block(block);
-        frame.render_widget(text, popup);
+        frame.render_widget(Paragraph::new(lines).block(block), popup);
     }
+}
+
+/// Breaks lines at spaces, and words that are longer than a line anywhere.
+fn wrap(text: &str, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let mut rest: Vec<char> = line.chars().collect();
+        while rest.len() > width.max(1) {
+            let space = rest[..=width].iter().rposition(|&c| c == ' ').filter(|&at| at > 0);
+            let end = space.unwrap_or(width.max(1));
+            lines.push(Line::raw(rest.drain(..end).collect::<String>()));
+            if space.is_some() {
+                rest.remove(0);
+            }
+        }
+        lines.push(Line::raw(rest.into_iter().collect::<String>()));
+    }
+    lines
 }
 
 /// The directory that somebody typed. A shell would replace `~`, and here no shell is involved.
@@ -972,7 +988,7 @@ mod tests {
             t.press(&[KeyCode::Backspace]);
             t.type_text(dest.path().to_str().unwrap());
             t.press(&[KeyCode::Enter]);
-            t.shows(&["0 files written", "exists", "Press r to replace the 1 files that exist."]);
+            t.shows(&["0 files written", "exists", "r replace existing files"]);
             std::fs::write(dest.path().join("app/bin/tool"), "old").unwrap();
             t.type_text("r");
             assert!(t.app.message.starts_with("1 files written"), "{}", t.app.message);
@@ -1130,6 +1146,14 @@ mod tests {
         t.press(&[KeyCode::Esc, KeyCode::End]);
         t.shows(&["n49"]);
         assert!(!t.screen().contains("exact"));
+    }
+
+    #[test]
+    fn long_messages_are_wrapped() {
+        let wrapped = |text, width| wrap(text, width).iter().map(Line::to_string).collect::<Vec<_>>();
+        assert_eq!(wrapped("ab cd\n\nabcdefg h", 4), ["ab", "cd", "", "abcd", "efg", "h"]);
+        assert_eq!(wrapped("abcd ef", 4), ["abcd", "ef"]);
+        assert_eq!(wrapped("äö", 0), ["ä", "ö"]);
     }
 
     #[test]
