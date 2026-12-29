@@ -124,3 +124,29 @@ fn hostile_names_cannot_leave_the_destination_or_reach_the_terminal() {
 fn wrong_input_is_reported() {
     run(&write(b"text"), "report", &[]).code(2).stderr(contains("cannot open").and(contains("tar archive")));
 }
+
+#[test]
+fn unknown_targets_are_explained() {
+    let command = |args: &[&str]| {
+        // Without a search path no engine is found.
+        let empty = tempdir().unwrap();
+        Command::cargo_bin("drillcore").unwrap().env("PATH", empty.path()).arg("report").args(args).assert()
+    };
+    command(&["nginx"]).code(2).stderr(contains("docker or podman or nerdctl is not installed"));
+    command(&["nginx", "--engine", "podman"]).code(2).stderr(contains("podman is not installed"));
+    command(&["missing.tar"]).code(2).stderr(contains("cannot open missing.tar"));
+    command(&["--", "-o"]).code(2).stderr(contains("not an image name"));
+}
+
+/// Run with `cargo test -- --ignored`.
+#[test]
+#[ignore = "needs a running docker"]
+fn images_come_from_docker() {
+    let docker = |args: &[&str]| std::process::Command::new("docker").args(args).output().unwrap();
+    let root = write(&tar(&[File("hello", b"from docker")]));
+    assert!(docker(&["import", root.path().to_str().unwrap(), "drillcore-test:1"]).status.success());
+    let command = |args: &[&str]| Command::cargo_bin("drillcore").unwrap().args(args).assert();
+    command(&["cat", "drillcore-test:1", "/hello"]).success().stdout("from docker");
+    docker(&["rmi", "drillcore-test:1"]);
+    command(&["cat", "drillcore-test:1", "/hello"]).code(2).stderr(contains("docker cannot export"));
+}

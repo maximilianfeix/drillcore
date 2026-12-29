@@ -1,10 +1,15 @@
 //! Command line of drillcore.
 
 mod commands;
+mod engine;
 mod extract;
 mod text;
 
-use std::{io, path::PathBuf, process::ExitCode};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -12,6 +17,7 @@ use drillcore::{
     archive::{self, Image, Selection},
     model::Model,
 };
+use tempfile::TempPath;
 
 /// Explore container images layer by layer, including the files a later layer deleted
 #[derive(Parser)]
@@ -23,8 +29,11 @@ struct Cli {
 
 #[derive(Args)]
 struct Source {
-    /// Archive from `docker save`, OCI archive or OCI layout directory
-    target: PathBuf,
+    /// Image name, archive from `docker save`, OCI archive or OCI layout directory
+    target: String,
+    /// Where to look for the image. By default the first one that is installed
+    #[arg(long)]
+    engine: Option<engine::Engine>,
     /// Image to use if the archive has several, for example nginx:latest
     #[arg(long, value_name = "NAME")]
     image: Option<String>,
@@ -120,8 +129,15 @@ fn complain(message: &str) {
     }
 }
 
-fn open(source: Source) -> Result<Image> {
-    archive::open(&source.target, &Selection { platform: source.platform, name: source.image })
+/// The second value deletes the export of an engine when it is dropped.
+fn open(source: Source) -> Result<(Image, Option<TempPath>)> {
+    let selection = Selection { platform: source.platform, name: source.image };
+    let path = Path::new(&source.target);
+    if path.exists() || engine::looks_like_file(&source.target) {
+        return Ok((archive::open(path, &selection)?, None));
+    }
+    let export = engine::save(&source.target, source.engine)?;
+    Ok((archive::open(&export, &selection)?, Some(export)))
 }
 
 fn model(image: &Image) -> Model<'_> {
@@ -138,7 +154,7 @@ fn layer_index(image: &Image, number: Option<usize>) -> Result<Option<usize>> {
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Report { source, json, top, max_wasted, min_efficiency } => {
-            let image = open(source)?;
+            let (image, _export) = open(source)?;
             let model = model(&image);
             commands::report(&image, &model, top, json)?;
             let violations = commands::violations(&model, max_wasted, min_efficiency);
@@ -146,16 +162,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
             return Ok(if violations.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) });
         }
         Command::Ls { source, path, layer, buried, by_size, json } => {
-            let image = open(source)?;
+            let (image, _export) = open(source)?;
             let options = commands::Listing { layer: layer_index(&image, layer)?, buried, by_size, json };
             commands::ls(&image, &model(&image), &path, &options)?;
         }
         Command::Cat { source, path, layer } => {
-            let image = open(source)?;
+            let (image, _export) = open(source)?;
             commands::cat(&image, &model(&image), &path, layer_index(&image, layer)?)?;
         }
         Command::Extract { source, path, output, layer, force } => {
-            let image = open(source)?;
+            let (image, _export) = open(source)?;
             let layer = layer_index(&image, layer)?;
             let outcome = commands::extract(&image, &model(&image), &path, &output, layer, force)?;
             for (path, error) in &outcome.failed {
