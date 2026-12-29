@@ -16,6 +16,9 @@ image, shows their content, and copies them out.
 Download the archive for your system from the [latest release](https://github.com/maximilianfeix/drillcore/releases/latest),
 unpack it, and put `drillcore` in a directory on your `PATH`. It is a single file without dependencies.
 
+The files are not signed by Apple or Microsoft. If macOS refuses to start drillcore, run
+`xattr -d com.apple.quarantine drillcore`. Windows may show a warning at the first start.
+
 With [Rust](https://rustup.rs) 1.90 or newer you can build it yourself:
 
 ```sh
@@ -75,8 +78,8 @@ is a newer one with many features. This table compares released versions, as of 
 | --- | --- | --- | --- |
 | Changes per layer, waste, limits for CI, JSON | yes | yes | yes |
 | Read a file | yes | no | yes |
-| Copy out | files and directories | files | single files |
-| All buried files in one view | tree, files can be opened | list of paths | list of paths |
+| Copy out | files and directories | files and directories | single files |
+| Buried files of the whole image | tree, files can be opened | list, without files deleted with their directory | list, leads to the layer |
 | `ls`, `cat`, `extract` for scripts | yes | no | no |
 | Compare two images | [planned](https://github.com/maximilianfeix/drillcore/issues/10) | no | yes |
 | Build and inspect in one step | no | yes | yes |
@@ -89,22 +92,27 @@ peak memory:
 
 | | Synthetic image, 4.9 GB, 400,000 files | `golang:1.27.5-trixie`, 0.3 GB |
 | --- | --- | --- |
-| drillcore, 20 threads | 0.93 s, 199 MB | 0.49 s, 25 MB |
-| drillcore, 4 threads | 1.42 s, 195 MB | 0.51 s, 24 MB |
-| drillcore, 1 thread | 3.66 s, 194 MB | 1.51 s, 23 MB |
-| dive | 5.35 s, 412 MB | 3.02 s, 64 MB |
-| LayerX, first time | 11.92 s, 1982 MB | 2.78 s, 161 MB |
-| LayerX, image opened before | 6.55 s, 2282 MB | **0.33 s**, 173 MB |
+| drillcore, 20 threads | 0.87 s, 199 MB | 0.48 s, 25 MB |
+| drillcore, 4 threads | 1.42 s, 195 MB | 0.50 s, 24 MB |
+| drillcore, 1 thread | 3.63 s, 194 MB | 1.50 s, 23 MB |
+| dive | 5.08 s, 426 MB | 2.99 s, 65 MB |
+| LayerX, first time | 8.65 s, 1411 MB | 2.74 s, 118 MB |
+| LayerX, image opened before | 4.12 s, 1311 MB | **0.25 s**, 121 MB |
 
-LayerX keeps its results, so it is faster than drillcore when you open a small image again. Measured on an Intel Core
-Ultra 7 265K in Linux under WSL 2, with the archives already in memory. Reading them from a disk was not measured.
-[`bench/`](bench) has the scripts and [raw results](bench/results), and `sh bench/run.sh` repeats everything.
+LayerX keeps its results, so it is faster than drillcore when you open a small image again. dive finds only 7 MB of waste
+in the synthetic image instead of 606 MB, because it does not count files that were deleted with their directory.
+
+Measured on an Intel Core Ultra 7 265K in Linux under WSL 2, with the archives already in memory. Reading them from a
+disk was not measured. [`bench/`](bench) has the scripts and [raw results](bench/results), and `sh bench/run.sh` repeats
+everything.
 
 ## Limits
 
 - An image in an engine has to be exported with `docker save` first. For large images this takes longer than everything
   drillcore does. Reading an archive avoids it.
 - Symbolic links are skipped when you extract, because an image could use them to write outside the destination.
+- `extract` does not restore owners, setuid bits or the modes of directories. On Windows, files with names that Windows
+  does not allow are reported and left out.
 - The content of sparse files cannot be read, only their size.
 - Images are not pulled from a registry. Use `docker pull` or `skopeo copy` first.
 - drillcore finds files, it does not judge them. For known kinds of secrets use a scanner as well.
