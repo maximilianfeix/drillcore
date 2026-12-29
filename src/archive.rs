@@ -244,7 +244,7 @@ impl SharedFile {
     }
 
     /// An empty file that only the user can read. The system deletes it when the program ends, whatever
-    /// the reason.
+    /// the reason. On Windows the rights of the temporary directory decide who can read it.
     #[cfg(unix)]
     pub fn temporary() -> io::Result<Self> {
         Ok(Self { file: Arc::new(tempfile::tempfile()?) })
@@ -254,8 +254,15 @@ impl SharedFile {
     pub fn temporary() -> io::Result<Self> {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        // The file is opened again by its path, so nobody else may change or replace it.
+        const FILE_SHARE_READ: u32 = 1;
         let mut options = File::options();
-        options.read(true).write(true).create_new(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+        options
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
         let file = tempfile::Builder::new().prefix("drillcore-").make(|path| options.open(path))?;
         let (file, path) = file.into_parts();
         Ok(Self { file: Arc::new(file), path: path.keep()? })
@@ -722,5 +729,21 @@ mod tests {
         for (raw, clean) in [("./usr//bin/", "usr/bin"), ("/a/../b", "b"), ("../../x", "x"), ("./", "")] {
             assert_eq!(normalize(raw), clean);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nobody_can_change_or_replace_a_temporary_file() {
+        let shared = SharedFile::temporary().unwrap();
+        let path = shared.path.clone();
+        io::Write::write_all(&mut shared.file(), b"data").unwrap();
+        assert!(File::options().write(true).open(&path).is_err());
+        assert!(std::fs::rename(&path, path.with_extension("old")).is_err());
+        assert!(std::fs::remove_file(&path).is_err());
+        let mut read = String::new();
+        shared.whole().unwrap().read_to_string(&mut read).unwrap();
+        assert_eq!(read, "data");
+        drop(shared);
+        assert!(!path.exists());
     }
 }
