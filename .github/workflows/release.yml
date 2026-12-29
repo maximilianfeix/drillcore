@@ -30,6 +30,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: rustup target add "$TARGET"
+      # The C compiler for the allocator.
+      - if: endsWith(matrix.target, '-musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo test --release --locked --target "$TARGET"
       - run: cargo build --release --locked --target "$TARGET"
       - name: Package

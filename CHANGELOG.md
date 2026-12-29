@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- The Linux files use the allocator mimalloc. They are faster, most of all with many files and threads, and need more
+  memory ([#22](https://github.com/maximilianfeix/drillcore/issues/22))
+
 ### Fixed
 
 - A hard link to a file that the same layer deleted no longer counts as visible. As in a container, it deletes its own
